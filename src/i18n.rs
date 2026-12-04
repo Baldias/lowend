@@ -10,7 +10,18 @@ pub enum Lang {
 pub enum Msg {
     PlayAString,
     NoMic,
+    NoSpeaker,
     Standard,
+    Tuner,
+    Metronome,
+    Volume,
+    TimeSig,
+    Sound,
+    Rhythm,
+    Tap,
+    Click,
+    Wood,
+    Drums,
 }
 
 impl Lang {
@@ -43,8 +54,28 @@ impl Lang {
             (En, PlayAString) => "Play a string",
             (It, NoMic) => "Microfono non disponibile",
             (En, NoMic) => "Microphone unavailable",
+            (It, NoSpeaker) => "Uscita audio non disponibile",
+            (En, NoSpeaker) => "Audio output unavailable",
             (It, Standard) => "STANDARD",
             (En, Standard) => "STANDARD",
+            (It, Tuner) => "ACCORDATORE",
+            (En, Tuner) => "TUNER",
+            (It, Metronome) => "METRONOMO",
+            (En, Metronome) => "METRONOME",
+            (It, Volume) => "VOLUME",
+            (En, Volume) => "VOLUME",
+            (It, TimeSig) => "TEMPO",
+            (En, TimeSig) => "TIME SIG",
+            (It, Sound) => "SUONO",
+            (En, Sound) => "SOUND",
+            (It, Rhythm) => "RITMO",
+            (En, Rhythm) => "RHYTHM",
+            (It | En, Tap) => "TAP",
+            (It | En, Click) => "Click",
+            (It, Wood) => "Legnetto",
+            (En, Wood) => "Woodblock",
+            (It, Drums) => "Batteria",
+            (En, Drums) => "Drum kit",
         }
     }
 }

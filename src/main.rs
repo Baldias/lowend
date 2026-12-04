@@ -1,22 +1,36 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window on Windows
+
 mod audio;
 mod i18n;
+mod metronome;
 mod pitch;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
-    Vec2, pos2, text::LayoutJob, vec2,
+    self, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Pos2, Rect, Response, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2, pos2, text::LayoutJob, vec2,
 };
 use i18n::{Lang, Msg};
+use metronome::{BEATS, Level, MAX_BPM, MIN_BPM, SUBDIVISIONS, Settings, Sound};
 use pitch::Note;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 // Design tokens (see README).
 const BG: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0C);
+const SURFACE: Color32 = Color32::from_rgb(0x15, 0x15, 0x17);
+const SURFACE_HI: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x21);
 const LINE: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2E);
 const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xEF);
 const MUTED: Color32 = Color32::from_rgb(0x6E, 0x6E, 0x74);
 const OK: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
 const OFF: Color32 = Color32::from_rgb(0xF5, 0xA5, 0x24);
+
+/// Default window size.
+const DESIGN: Vec2 = vec2(640.0, 400.0);
+/// Content never grows past this; bigger windows just add margin around it.
+const MAX_CONTENT: Vec2 = vec2(760.0, 480.0);
+const HEADER: f32 = 48.0;
+const PAD: f32 = 24.0;
 
 const A4: f32 = 440.0;
 const IN_TUNE_CENTS: f32 = 5.0;
@@ -24,6 +38,16 @@ const IN_TUNE_CENTS: f32 = 5.0;
 const STRINGS: [i32; 4] = [28, 33, 38, 43];
 /// Keep showing the last reading this long after the signal drops (seconds).
 const HOLD: f64 = 0.6;
+/// Pitch analyses per second; the needle animates at full frame rate in between.
+const DETECT_HZ: f64 = 25.0;
+/// Needle easing speed (1/s): higher = snappier, lower = smoother.
+const NEEDLE_SPEED: f32 = 14.0;
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Tuner,
+    Metronome,
+}
 
 struct Reading {
     hz: f32,
@@ -31,18 +55,23 @@ struct Reading {
 }
 
 struct App {
-    mic: Result<(audio::Mic, pitch::Detector), String>,
     lang: Lang,
+    tab: Tab,
+    // Tuner
+    mic: Result<(audio::Mic, pitch::Detector), String>,
     reading: Option<Reading>,
     /// Needle position actually drawn, eased toward the measured cents every frame.
     needle: f32,
     last_detect: f64,
+    // Metronome
+    metro: Arc<Mutex<Settings>>,
+    beat: Arc<AtomicU32>,
+    /// Opened on first play, so the app holds no output stream until it's needed.
+    speaker: Option<Result<audio::Speaker, String>>,
+    taps: Vec<f64>,
+    last_beat: u32,
+    pulse_at: f64,
 }
-
-/// Pitch analyses per second; the needle animates at full frame rate in between.
-const DETECT_HZ: f64 = 25.0;
-/// Needle easing speed (1/s): higher = snappier, lower = smoother.
-const NEEDLE_SPEED: f32 = 14.0;
 
 impl App {
     fn update_reading(&mut self, now: f64) {
@@ -63,32 +92,54 @@ impl App {
             self.reading = None;
         }
     }
-}
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
-        self.update_reading(now);
-        ui.ctx().request_repaint();
-
-        let r = ui.max_rect();
+    fn header(&mut self, ui: &Ui, r: Rect) {
         let p = ui.painter();
-        p.rect_filled(r, 0.0, BG);
-        let mono = |s| FontId::new(s, FontFamily::Monospace);
-        let cx = r.center().x;
-
-        // Header: tuning on the right, language toggle at the far right.
         let hy = r.top() + 24.0;
-        let lang_rect = text(p, pos2(r.right() - 24.0, hy), Align2::RIGHT_CENTER, self.lang.code(), mono(11.0), MUTED, 0.4);
-        let lang = ui.interact(lang_rect.expand(6.0), ui.scope_id().with("lang"), Sense::click());
-        if lang.hovered() {
-            text(p, pos2(r.right() - 24.0, hy), Align2::RIGHT_CENTER, self.lang.code(), mono(11.0), TEXT, 0.4);
+        // macOS: the background isn't draggable (knobs need drags), so the header moves the window.
+        let bar = Rect::from_min_max(r.min, pos2(r.right(), r.top() + HEADER));
+        if ui.interact(bar, ui.scope_id().with("drag"), Sense::drag()).drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+
+        // Tabs, centered.
+        let tabs = [(Tab::Tuner, Msg::Tuner), (Tab::Metronome, Msg::Metronome)];
+        let gap = 28.0;
+        let widths: Vec<f32> = tabs.iter().map(|&(_, m)| measure(p, self.lang.t(m), mono(11.0), 0.6).x).collect();
+        let mut x = r.center().x - (widths.iter().sum::<f32>() + gap) / 2.0;
+        for ((tab, msg), w) in tabs.into_iter().zip(widths) {
+            let rect = Rect::from_min_size(pos2(x, hy - 10.0), vec2(w, 20.0));
+            let resp = ui.interact(rect.expand(6.0), ui.scope_id().with(msg as u8), Sense::click());
+            let active = self.tab == tab;
+            let color = if active || resp.hovered() { TEXT } else { MUTED };
+            text(p, rect.left_center(), Align2::LEFT_CENTER, self.lang.t(msg), mono(11.0), color, 0.6);
+            if active {
+                p.circle_filled(pos2(rect.center().x, hy + 14.0), 2.0, TEXT);
+            }
+            if resp.clicked() {
+                self.tab = tab;
+            }
+            x += w + gap;
+        }
+
+        // Language toggle, far right.
+        let code = self.lang.code();
+        let lr = measure_rect(p, pos2(r.right() - PAD, hy), Align2::RIGHT_CENTER, code, mono(11.0), 0.6);
+        let lang = ui.interact(lr.expand(6.0), ui.scope_id().with("lang"), Sense::click());
+        text(p, lr.min, Align2::LEFT_TOP, code, mono(11.0), if lang.hovered() { TEXT } else { MUTED }, 0.6);
         if lang.clicked() {
             self.lang = self.lang.next();
         }
-        let tuning = format!("{} · A4 {}", self.lang.t(Msg::Standard), A4);
-        text(p, pos2(lang_rect.left() - 16.0, hy), Align2::RIGHT_CENTER, &tuning, mono(11.0), MUTED, 0.4);
+        if self.tab == Tab::Tuner {
+            let tuning = format!("{} · A4 {}", self.lang.t(Msg::Standard), A4);
+            text(p, pos2(lr.left() - 16.0, hy), Align2::RIGHT_CENTER, &tuning, mono(11.0), MUTED, 0.6);
+        }
+    }
+
+    fn tuner(&mut self, ui: &Ui, r: Rect, now: f64, dt: f32) {
+        self.update_reading(now);
+        let p = ui.painter();
+        let cx = r.center().x;
 
         let note = self.reading.as_ref().map(|rd| (Note::from_hz(rd.hz, A4), rd.hz));
         let in_tune = note.is_some_and(|(n, _)| n.cents.abs() <= IN_TUNE_CENTS);
@@ -97,25 +148,24 @@ impl eframe::App for App {
             self.needle += (n.cents - self.needle) * (1.0 - (-dt * NEEDLE_SPEED).exp());
         }
 
-        // Bottom-up layout: string keys, then meter, readout centered in the remaining space.
-        let keys_top = r.bottom() - 24.0 - 56.0;
-        let meter_top = keys_top - 40.0 - 72.0;
-        let ry = (r.top() + 40.0 + meter_top) / 2.0;
+        // Bottom-up: string keys, meter, then the readout centered in what's left.
+        let keys_top = r.bottom() - PAD - 56.0;
+        let meter_top = keys_top - 24.0 - 72.0;
+        let ry = (r.top() + meter_top) / 2.0;
 
-        // Readout
-        let big = FontId::new(168.0, FontFamily::Name("semibold".into()));
+        let big = FontId::new(128.0, FontFamily::Name("semibold".into()));
         let (label, color) = match note {
             Some((n, _)) => (n.name(), if in_tune { OK } else { TEXT }),
-            // Invisible "E" keeps the layout; the idle dot is drawn as a shape (no font glyph needed).
+            // Invisible "E" keeps the layout; the idle dot is a shape (no font glyph needed).
             None => ("E", Color32::TRANSPARENT),
         };
-        let nr = text(p, pos2(cx, ry - 20.0), Align2::CENTER_CENTER, label, big, color, -6.0);
+        let nr = text(p, pos2(cx, ry - 14.0), Align2::CENTER_CENTER, label, big, color, -4.0);
         if note.is_none() {
-            p.circle_filled(pos2(cx, nr.center().y + 10.0), 8.0, LINE);
+            p.circle_filled(pos2(cx, nr.center().y + 8.0), 7.0, LINE);
         }
         let sub = match note {
             Some((n, hz)) => {
-                text(p, pos2(nr.right() + 4.0, nr.bottom() - 40.0), Align2::LEFT_BOTTOM, &n.octave().to_string(), mono(24.0), MUTED, 0.0);
+                text(p, pos2(nr.right() + 4.0, nr.bottom() - 30.0), Align2::LEFT_BOTTOM, &n.octave().to_string(), mono(22.0), MUTED, 0.0);
                 let mut job = LayoutJob::default();
                 job.append(&format!("{:+.0} ¢", n.cents), 0.0, fmt(mono(14.0), accent, 0.0));
                 job.append(&format!("{hz:.2} Hz"), 16.0, fmt(mono(14.0), MUTED, 0.0));
@@ -127,14 +177,13 @@ impl eframe::App for App {
             }
         };
         let g = p.layout_job(sub);
-        p.galley(Align2::CENTER_TOP.anchor_size(pos2(cx, nr.bottom() - 16.0), g.size()).min, g, MUTED);
+        p.galley(Align2::CENTER_TOP.anchor_size(pos2(cx, nr.bottom() - 12.0), g.size()).min, g, MUTED);
 
-        let needle = note.map(|_| self.needle);
-        meter(p, Rect::from_center_size(pos2(cx, meter_top + 36.0), vec2(312.0, 72.0)), needle, accent);
+        let span = (r.width() * 0.4).min(260.0);
+        let mr = Rect::from_center_size(pos2(cx, meter_top + 36.0), vec2(span * 2.0 + 24.0, 72.0));
+        meter(p, mr, span, note.map(|_| self.needle), accent);
 
-        // String keys
-        let size = 56.0;
-        let gap = 12.0;
+        let (size, gap) = (56.0, 12.0);
         let x0 = cx - (STRINGS.len() as f32 * (size + gap) - gap) / 2.0;
         for (i, &midi) in STRINGS.iter().enumerate() {
             let k = Rect::from_min_size(pos2(x0 + i as f32 * (size + gap), keys_top), Vec2::splat(size));
@@ -145,15 +194,238 @@ impl eframe::App for App {
                 _ => (Color32::TRANSPARENT, Stroke::new(1.5, LINE), MUTED),
             };
             p.rect(k, CornerRadius::same(14), fill, stroke, StrokeKind::Inside);
-            let name = Note { midi, cents: 0.0 }.name();
-            text(p, k.center(), Align2::CENTER_CENTER, name, FontId::new(18.0, FontFamily::Name("medium".into())), tc, 0.0);
+            text(p, k.center(), Align2::CENTER_CENTER, Note { midi, cents: 0.0 }.name(), medium(18.0), tc, 0.0);
+        }
+    }
+
+    fn metronome(&mut self, ui: &Ui, r: Rect, now: f64) {
+        let p = ui.painter();
+        let mut m = *self.metro.lock().unwrap();
+        let lang = self.lang;
+        let t = |msg| lang.t(msg);
+
+        // --- Top band: volume, time signature, sound, rhythm (Parallax-style columns). ---
+        let band_top = r.top() + 8.0;
+        let col_w = (r.width() - 2.0 * PAD) / 4.0;
+        let col = |i: usize| r.left() + PAD + col_w * (i as f32 + 0.5);
+        let label_y = band_top + 10.0;
+        for (i, msg) in [Msg::Volume, Msg::TimeSig, Msg::Sound, Msg::Rhythm].into_iter().enumerate() {
+            text(p, pos2(col(i), label_y), Align2::CENTER_CENTER, t(msg), mono(11.0), MUTED, 0.6);
+        }
+        let ctl_y = band_top + 50.0;
+
+        m.volume = knob(ui, pos2(col(0), ctl_y), 22.0, m.volume, "volume");
+        let db = metronome::volume_db(m.volume).map_or("OFF".into(), |d| format!("{d:.1} dB"));
+        text(p, pos2(col(0), ctl_y + 40.0), Align2::CENTER_CENTER, &db, mono(12.0), TEXT, 0.0);
+
+        let pill_w = (col_w - 20.0).min(140.0);
+        let pill = |i: usize| Rect::from_center_size(pos2(col(i), ctl_y), vec2(pill_w, 36.0));
+        let bi = BEATS.iter().position(|&b| b == m.beats).unwrap_or(2);
+        m.beats = BEATS[cycle(bi, BEATS.len(), stepper(ui, pill(1), "beats", &format!("{}/4", m.beats)))];
+        let si = Sound::ALL.iter().position(|&s| s == m.sound).unwrap_or(0);
+        let sound_name = t(match m.sound {
+            Sound::Click => Msg::Click,
+            Sound::Wood => Msg::Wood,
+            Sound::Drums => Msg::Drums,
+        });
+        m.sound = Sound::ALL[cycle(si, Sound::ALL.len(), stepper(ui, pill(2), "sound", sound_name))];
+        let ri = SUBDIVISIONS.iter().position(|&(s, _)| s == m.sub).unwrap_or(0);
+        m.sub = SUBDIVISIONS[cycle(ri, SUBDIVISIONS.len(), stepper(ui, pill(3), "rhythm", SUBDIVISIONS[ri].1))].0;
+
+        let div_y = ctl_y + 66.0;
+        p.hline(r.x_range(), div_y, Stroke::new(1.0, LINE));
+
+        // --- Lower band: BPM, TAP, play/stop. ---
+        let row_y = div_y + 78.0;
+        text(p, pos2(r.left() + PAD + 28.0, row_y - 50.0), Align2::LEFT_CENTER, "BPM", mono(11.0), MUTED, 0.6);
+        let up = Rect::from_center_size(pos2(r.left() + PAD + 8.0, row_y - 12.0), vec2(20.0, 18.0));
+        let down = Rect::from_center_size(pos2(r.left() + PAD + 8.0, row_y + 12.0), vec2(20.0, 18.0));
+        for (rect, dir, id) in [(up, 1.0, "up"), (down, -1.0, "down")] {
+            let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+            let c = if resp.hovered() { TEXT } else { MUTED };
+            let tip = rect.center() + vec2(0.0, -6.0 * dir);
+            let base = rect.center().y + 5.0 * dir;
+            p.add(Shape::convex_polygon(vec![tip, pos2(tip.x + 7.0, base), pos2(tip.x - 7.0, base)], c, Stroke::NONE));
+            if resp.clicked() {
+                m.bpm = (m.bpm.round() + dir).clamp(MIN_BPM, MAX_BPM);
+            }
+        }
+        let big = FontId::new(96.0, FontFamily::Name("semibold".into()));
+        let bpm_rect = text(p, pos2(r.left() + PAD + 26.0, row_y), Align2::LEFT_CENTER, &format!("{:.1}", m.bpm), big, TEXT, -3.0);
+        // Drag up/down or scroll on the number for fine changes.
+        let num = ui.interact(bpm_rect, ui.scope_id().with("bpm"), Sense::drag());
+        if num.hovered() || num.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            let d = -num.drag_delta().y * 0.2 + ui.input(|i| i.smooth_scroll_delta.y) * 0.05;
+            m.bpm = (m.bpm + d).clamp(MIN_BPM, MAX_BPM);
+        }
+
+        let play_c = pos2(r.right() - PAD - 34.0, row_y);
+        let tap_c = pos2(play_c.x - 96.0, row_y);
+        if round_button(ui, tap_c, 28.0, "tap").clicked() {
+            self.tap(&mut m, now);
+        }
+        text(p, tap_c, Align2::CENTER_CENTER, t(Msg::Tap), medium(15.0), TEXT, 0.4);
+
+        let play = round_button(ui, play_c, 28.0, "play");
+        if m.playing {
+            p.rect_filled(Rect::from_center_size(play_c, Vec2::splat(16.0)), 2.0, TEXT);
+        } else {
+            let c = play_c + vec2(2.0, 0.0);
+            p.add(Shape::convex_polygon(vec![c + vec2(-7.0, -10.0), c + vec2(10.0, 0.0), c + vec2(-7.0, 10.0)], TEXT, Stroke::NONE));
+        }
+        let keys = ui.input(|i| (i.key_pressed(Key::Space), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
+        if play.clicked() || keys.0 {
+            self.toggle(&mut m, now);
+        }
+        m.bpm = (m.bpm + if keys.1 { 1.0 } else if keys.2 { -1.0 } else { 0.0 }).clamp(MIN_BPM, MAX_BPM);
+
+        if let Some(Err(_)) = self.speaker {
+            text(p, pos2(r.center().x, row_y + 60.0), Align2::CENTER_CENTER, t(Msg::NoSpeaker), FontId::proportional(13.0), OFF, 0.0);
+        }
+
+        // --- Beat dots: ring = current beat, dot above = accent, dot below = second sound. Click to cycle. ---
+        let beat = self.beat.load(Ordering::Relaxed).min(m.beats - 1);
+        if m.playing && beat != self.last_beat {
+            (self.last_beat, self.pulse_at) = (beat, now);
+        }
+        let dots_y = r.bottom() - PAD - 18.0;
+        let spacing = ((r.width() - 2.0 * PAD) / m.beats as f32).min(110.0);
+        let x0 = r.center().x - spacing * (m.beats as f32 - 1.0) / 2.0;
+        for b in 0..m.beats {
+            let c = pos2(x0 + spacing * b as f32, dots_y);
+            let resp = ui.interact(Rect::from_center_size(c, vec2(40.0, 72.0)), ui.scope_id().with(("dot", b)), Sense::click());
+            let level = &mut m.levels[b as usize];
+            if resp.clicked() {
+                *level = level.next();
+            }
+            let current = m.playing && b == beat;
+            let pulse = if current { 3.0 * (-(now - self.pulse_at) as f32 / 0.08).exp() } else { 0.0 };
+            if current {
+                p.circle_stroke(c, 16.0, Stroke::new(3.0, MUTED));
+            }
+            match *level {
+                Level::Accent => {
+                    p.circle_filled(c - vec2(0.0, 28.0), 3.0, TEXT);
+                    p.circle_filled(c, 11.0 + pulse, TEXT);
+                }
+                Level::Alt => {
+                    p.circle_filled(c + vec2(0.0, 28.0), 3.0, TEXT);
+                    p.circle_filled(c, 11.0 + pulse, TEXT);
+                }
+                Level::Normal => {
+                    p.circle_filled(c, 11.0 + pulse, if resp.hovered() { TEXT } else { TEXT.gamma_multiply(0.8) });
+                }
+                Level::Mute => {
+                    p.circle_stroke(c, 10.0 + pulse, Stroke::new(1.5, if resp.hovered() { MUTED } else { LINE }));
+                }
+            }
+        }
+
+        *self.metro.lock().unwrap() = m;
+    }
+
+    fn toggle(&mut self, m: &mut Settings, now: f64) {
+        if !m.playing && self.speaker.is_none() {
+            self.speaker = Some(audio::Speaker::open(self.metro.clone(), self.beat.clone()));
+        }
+        m.playing = !m.playing && matches!(self.speaker, Some(Ok(_)));
+        (self.last_beat, self.pulse_at) = (0, now);
+    }
+
+    /// Tap tempo: average of the last few intervals; a pause over 2 s starts over.
+    fn tap(&mut self, m: &mut Settings, now: f64) {
+        if self.taps.last().is_some_and(|&t| now - t > 2.0) {
+            self.taps.clear();
+        }
+        self.taps.push(now);
+        if self.taps.len() > 5 {
+            self.taps.remove(0);
+        }
+        if let [first, .., last] = self.taps[..] {
+            let interval = (last - first) / (self.taps.len() - 1) as f64;
+            m.bpm = ((60.0 / interval) as f32 * 10.0).round() / 10.0;
+            m.bpm = m.bpm.clamp(MIN_BPM, MAX_BPM);
         }
     }
 }
 
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
+        ui.ctx().request_repaint();
+        // macOS HIG: controls keep their size; extra window space is reflowed, not zoomed.
+        // Content sits in a centered column with a max size, so fullscreen stays compact.
+        let window = ui.max_rect();
+        ui.painter().rect_filled(window, 0.0, BG);
+        // Header stays pinned to the window top (next to the traffic lights); the body is centered below.
+        let cols = Rect::from_center_size(window.center(), vec2(window.width().min(MAX_CONTENT.x), window.height()));
+        self.header(ui, Rect::from_min_max(pos2(cols.left(), window.top()), pos2(cols.right(), window.top() + HEADER)));
+        let below = Rect::from_min_max(pos2(cols.left(), window.top() + HEADER), pos2(cols.right(), window.bottom()));
+        let body = Rect::from_center_size(below.center(), vec2(below.width(), below.height().min(MAX_CONTENT.y - HEADER)));
+        match self.tab {
+            Tab::Tuner => self.tuner(ui, body, now, dt),
+            Tab::Metronome => self.metronome(ui, body, now),
+        }
+    }
+}
+
+// --- Widgets ---
+
+fn cycle(i: usize, len: usize, step: i32) -> usize {
+    (i as i32 + step).rem_euclid(len as i32) as usize
+}
+
+/// Value pill with ‹ › chevrons: click the left chevron for previous, anywhere else for next.
+fn stepper(ui: &Ui, rect: Rect, id: &str, value: &str) -> i32 {
+    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, if resp.hovered() { SURFACE_HI } else { SURFACE });
+    text(p, pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, value, FontId::proportional(15.0), TEXT, 0.0);
+    let prev = pos2(rect.right() - 34.0, rect.center().y);
+    let next = pos2(rect.right() - 16.0, rect.center().y);
+    for (c, dir) in [(prev, -1.0), (next, 1.0)] {
+        p.add(Shape::line(vec![c + vec2(-2.5 * dir, -5.0), c + vec2(2.5 * dir, 0.0), c + vec2(-2.5 * dir, 5.0)], Stroke::new(1.5, MUTED)));
+    }
+    match resp.interact_pointer_pos() {
+        Some(pos) if resp.clicked() => if (pos.x - prev.x).abs() < 10.0 { -1 } else { 1 },
+        _ => 0,
+    }
+}
+
+/// Rotary knob, 270° sweep. Drag up/down to turn, double-click to reset to max.
+fn knob(ui: &Ui, c: Pos2, r: f32, value: f32, id: &str) -> f32 {
+    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(r * 2.0 + 12.0)), ui.scope_id().with(id), Sense::click_and_drag());
+    let mut v = (value - resp.drag_delta().y * 0.006).clamp(0.0, 1.0);
+    if resp.double_clicked() {
+        v = 1.0;
+    }
+    let p = ui.painter();
+    let angle = |v: f32| (135.0 + 270.0 * v).to_radians();
+    let arc = |from: f32, to: f32| -> Vec<Pos2> {
+        (0..=40).map(|i| from + (to - from) * i as f32 / 40.0).map(|a| c + (r + 5.0) * vec2(a.cos(), a.sin())).collect()
+    };
+    p.add(Shape::line(arc(angle(0.0), angle(1.0)), Stroke::new(3.0, LINE)));
+    if v > 0.0 {
+        p.add(Shape::line(arc(angle(0.0), angle(v)), Stroke::new(3.0, if resp.hovered() || resp.dragged() { TEXT } else { MUTED })));
+    }
+    p.circle(c, r - 2.0, SURFACE, Stroke::new(1.5, LINE));
+    let a = angle(v);
+    p.line_segment([c + (r * 0.15) * vec2(a.cos(), a.sin()), c + (r - 6.0) * vec2(a.cos(), a.sin())], Stroke::new(2.5, TEXT));
+    v
+}
+
+/// Round button with a soft outer ring.
+fn round_button(ui: &Ui, c: Pos2, r: f32, id: &str) -> Response {
+    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(r * 2.0 + 12.0)), ui.scope_id().with(id), Sense::click());
+    let p = ui.painter();
+    p.circle_filled(c, r + 7.0, SURFACE);
+    p.circle(c, r, BG, Stroke::new(1.5, if resp.hovered() { MUTED } else { LINE }));
+    resp
+}
+
 /// Cents meter: ticks every 5 ¢ from −50 to +50, green zone ±5 ¢, needle at `cents`.
-fn meter(p: &egui::Painter, r: Rect, cents: Option<f32>, accent: Color32) {
-    let span = 144.0;
+fn meter(p: &egui::Painter, r: Rect, span: f32, cents: Option<f32>, accent: Color32) {
     let x = |c: f32| r.center().x + c.clamp(-50.0, 50.0) / 50.0 * span;
     let ticks_y = r.top() + 20.0;
     let zone = Rect::from_x_y_ranges(x(-IN_TUNE_CENTS)..=x(IN_TUNE_CENTS), r.top() + 4.0..=r.top() + 36.0);
@@ -171,20 +443,42 @@ fn meter(p: &egui::Painter, r: Rect, cents: Option<f32>, accent: Color32) {
     if let Some(c) = cents {
         p.rect_filled(Rect::from_center_size(pos2(x(c), ticks_y), vec2(4.0, 44.0)), 2.0, accent);
     }
-    for (label, k) in [("−50", -50.0), ("0", 0.0), ("+50", 50.0)] {
-        text(p, pos2(x(k), r.bottom() - 4.0), Align2::CENTER_BOTTOM, label, FontId::monospace(11.0), MUTED, 0.4);
+    for (label, k) in [("-50", -50.0), ("0", 0.0), ("+50", 50.0)] {
+        text(p, pos2(x(k), r.bottom() - 4.0), Align2::CENTER_BOTTOM, label, mono(11.0), MUTED, 0.4);
     }
+}
+
+// --- Text helpers ---
+
+fn mono(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
+}
+
+fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("medium".into()))
 }
 
 fn fmt(font_id: FontId, color: Color32, extra_letter_spacing: f32) -> egui::TextFormat {
     egui::TextFormat { font_id, color, extra_letter_spacing, ..Default::default() }
 }
 
-/// Paints one line of text anchored at `pos`, returns its rect.
-fn text(p: &egui::Painter, pos: Pos2, align: Align2, s: &str, font: FontId, color: Color32, spacing: f32) -> Rect {
+fn galley(p: &egui::Painter, s: &str, font: FontId, color: Color32, spacing: f32) -> Arc<egui::Galley> {
     let mut job = LayoutJob::default();
     job.append(s, 0.0, fmt(font, color, spacing));
-    let g = p.layout_job(job);
+    p.layout_job(job)
+}
+
+fn measure(p: &egui::Painter, s: &str, font: FontId, spacing: f32) -> Vec2 {
+    galley(p, s, font, TEXT, spacing).size()
+}
+
+fn measure_rect(p: &egui::Painter, pos: Pos2, align: Align2, s: &str, font: FontId, spacing: f32) -> Rect {
+    align.anchor_size(pos, measure(p, s, font, spacing))
+}
+
+/// Paints one line of text anchored at `pos`, returns its rect.
+fn text(p: &egui::Painter, pos: Pos2, align: Align2, s: &str, font: FontId, color: Color32, spacing: f32) -> Rect {
+    let g = galley(p, s, font, color, spacing);
     let rect = align.anchor_size(pos, g.size());
     p.galley(rect.min, g, color);
     rect
@@ -214,12 +508,12 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("lowend")
-            .with_inner_size([360.0, 480.0])
-            .with_min_inner_size([340.0, 440.0])
+            .with_inner_size(DESIGN)
+            .with_resizable(true)
+            .with_min_inner_size([600.0, 380.0])
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
-            .with_title_shown(false)
-            .with_movable_by_background(true),
+            .with_title_shown(false),
         ..Default::default()
     };
     eframe::run_native(
@@ -231,7 +525,20 @@ fn main() -> eframe::Result {
                 let d = pitch::Detector::new(m.sample_rate);
                 (m, d)
             });
-            Ok(Box::new(App { mic, lang: Lang::detect(), reading: None, needle: 0.0, last_detect: 0.0 }))
+            Ok(Box::new(App {
+                lang: Lang::detect(),
+                tab: Tab::Tuner,
+                mic,
+                reading: None,
+                needle: 0.0,
+                last_detect: 0.0,
+                metro: Arc::new(Mutex::new(Settings::default())),
+                beat: Arc::new(AtomicU32::new(0)),
+                speaker: None,
+                taps: Vec::new(),
+                last_beat: 0,
+                pulse_at: 0.0,
+            }))
         }),
     )
 }
