@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window on Windows
 
+mod amp;
 mod audio;
 mod i18n;
+mod link;
 mod metronome;
 mod pitch;
 
@@ -9,11 +11,12 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, Ui, Vec2, pos2, text::LayoutJob, vec2,
 };
+use amp::Preset;
 use i18n::{Lang, Msg};
 use metronome::{BEATS, Level, MAX_BPM, MIN_BPM, SUBDIVISIONS, Settings, Sound};
 use pitch::Note;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 // Design tokens (see README).
 const BG: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0C);
@@ -26,9 +29,11 @@ const OK: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
 const OFF: Color32 = Color32::from_rgb(0xF5, 0xA5, 0x24);
 
 /// Default window size.
-const DESIGN: Vec2 = vec2(640.0, 400.0);
+const DESIGN: Vec2 = vec2(720.0, 440.0);
 /// Content never grows past this; bigger windows just add margin around it.
 const MAX_CONTENT: Vec2 = vec2(760.0, 480.0);
+/// Largest size of the tuner and metronome panels.
+const PANEL: Vec2 = vec2(640.0, 352.0);
 const HEADER: f32 = 48.0;
 const PAD: f32 = 24.0;
 
@@ -43,8 +48,9 @@ const DETECT_HZ: f64 = 25.0;
 /// Needle easing speed (1/s): higher = snappier, lower = smoother.
 const NEEDLE_SPEED: f32 = 14.0;
 
+/// Tools that open over the amp when needed.
 #[derive(PartialEq, Clone, Copy)]
-enum Tab {
+enum Panel {
     Tuner,
     Metronome,
 }
@@ -56,7 +62,12 @@ struct Reading {
 
 struct App {
     lang: Lang,
-    tab: Tab,
+    panel: Option<Panel>,
+    shared: audio::Shared,
+    /// Opened on first use, so the app holds no output stream until it's needed.
+    speaker: Option<Result<audio::Speaker, String>>,
+    /// Input meter, falls slowly.
+    input_level: f32,
     // Tuner
     mic: Result<(audio::Mic, pitch::Detector), String>,
     reading: Option<Reading>,
@@ -64,16 +75,61 @@ struct App {
     needle: f32,
     last_detect: f64,
     // Metronome
-    metro: Arc<Mutex<Settings>>,
-    beat: Arc<AtomicU32>,
-    /// Opened on first play, so the app holds no output stream until it's needed.
-    speaker: Option<Result<audio::Speaker, String>>,
     taps: Vec<f64>,
     last_beat: u32,
     pulse_at: f64,
 }
 
 impl App {
+    fn new() -> Self {
+        App {
+            lang: Lang::detect(),
+            panel: None,
+            shared: audio::Shared::default(),
+            speaker: None,
+            input_level: 0.0,
+            mic: Err("not opened yet".into()),
+            reading: None,
+            needle: 0.0,
+            last_detect: 0.0,
+            taps: Vec::new(),
+            last_beat: 0,
+            pulse_at: 0.0,
+        }
+    }
+
+    fn open_mic(&mut self) {
+        self.mic = audio::Mic::open().map(|m| {
+            let d = pitch::Detector::new(m.sample_rate);
+            (m, d)
+        });
+    }
+
+    fn open_speaker(&mut self) {
+        let input = self.mic.as_ref().ok().map(|(m, _)| (m.link.clone(), m.sample_rate));
+        self.speaker = Some(audio::Speaker::open(self.shared.clone(), input));
+    }
+
+    /// Why the amp can't play live right now, if it can't.
+    fn live_problem(&self) -> Option<Msg> {
+        match (&self.mic, &self.speaker) {
+            (Err(_), _) => Some(Msg::NoMic),
+            (_, Some(Err(_))) => Some(Msg::NoSpeaker),
+            (Ok((m, _)), Some(Ok(s))) if m.sample_rate != s.sample_rate => Some(Msg::DeviceMismatch),
+            _ => None,
+        }
+    }
+
+    fn power(&mut self, a: &mut amp::Settings) {
+        if !a.on {
+            // Reopen both, so an interface plugged in after launch is picked up.
+            self.speaker = None;
+            self.open_mic();
+            self.open_speaker();
+        }
+        a.on = !a.on && self.live_problem().is_none();
+    }
+
     fn update_reading(&mut self, now: f64) {
         if now - self.last_detect < 1.0 / DETECT_HZ {
             return;
@@ -102,22 +158,23 @@ impl App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
-        // Tabs, centered.
-        let tabs = [(Tab::Tuner, Msg::Tuner), (Tab::Metronome, Msg::Metronome)];
+        // Tools, centered. Click to open, click again to close.
+        let tabs = [(Panel::Tuner, Msg::Tuner), (Panel::Metronome, Msg::Metronome)];
+        let playing = self.shared.metro.lock().unwrap().playing;
         let gap = 28.0;
         let widths: Vec<f32> = tabs.iter().map(|&(_, m)| measure(p, self.lang.t(m), mono(11.0), 0.6).x).collect();
         let mut x = r.center().x - (widths.iter().sum::<f32>() + gap) / 2.0;
         for ((tab, msg), w) in tabs.into_iter().zip(widths) {
             let rect = Rect::from_min_size(pos2(x, hy - 10.0), vec2(w, 20.0));
             let resp = ui.interact(rect.expand(6.0), ui.scope_id().with(msg as u8), Sense::click());
-            let active = self.tab == tab;
+            let active = self.panel == Some(tab);
             let color = if active || resp.hovered() { TEXT } else { MUTED };
             text(p, rect.left_center(), Align2::LEFT_CENTER, self.lang.t(msg), mono(11.0), color, 0.6);
-            if active {
-                p.circle_filled(pos2(rect.center().x, hy + 14.0), 2.0, TEXT);
+            if active || (playing && tab == Panel::Metronome) {
+                p.circle_filled(pos2(rect.center().x, hy + 14.0), 2.0, if playing && tab == Panel::Metronome { OK } else { TEXT });
             }
             if resp.clicked() {
-                self.tab = tab;
+                self.panel = if active { None } else { Some(tab) };
             }
             x += w + gap;
         }
@@ -130,9 +187,116 @@ impl App {
         if lang.clicked() {
             self.lang = self.lang.next();
         }
-        if self.tab == Tab::Tuner {
+        if self.panel == Some(Panel::Tuner) {
             let tuning = format!("{} · A4 {}", self.lang.t(Msg::Standard), A4);
             text(p, pos2(lr.left() - 16.0, hy), Align2::RIGHT_CENTER, &tuning, mono(11.0), MUTED, 0.6);
+        }
+    }
+
+    fn amp(&mut self, ui: &Ui, r: Rect, dt: f32) {
+        let p = ui.painter();
+        let mut a = *self.shared.amp.lock().unwrap();
+        let lang = self.lang;
+        let t = |msg| lang.t(msg);
+
+        // --- Top row: preset, input level, power. ---
+        let top_y = r.top() + 30.0;
+        let preset = Preset::of(&a);
+        let label = t(match preset {
+            Some(Preset::Clean) => Msg::Clean,
+            Some(Preset::Warm) => Msg::Warm,
+            Some(Preset::Mean) => Msg::Mean,
+            None => Msg::Custom,
+        });
+        let pill = Rect::from_min_size(pos2(r.left() + PAD, top_y - 18.0), vec2(180.0, 36.0));
+        let step = stepper(ui, pill, "amp-preset", label);
+        if step != 0 {
+            let i = preset.and_then(|p| Preset::ALL.iter().position(|&q| q == p));
+            // From custom knobs, either chevron lands on the first preset.
+            a = Preset::ALL[i.map_or(0, |i| cycle(i, Preset::ALL.len(), step))].apply(a);
+        }
+
+        let power_c = pos2(r.right() - PAD - 22.0, top_y);
+        if round_button(ui, power_c, 16.0, "amp-power").clicked() {
+            self.power(&mut a);
+        }
+        let on = if a.on { OK } else { MUTED };
+        let icon = (0..=24).map(|i| (-50.0 + 280.0 * i as f32 / 24.0).to_radians()).map(|g| power_c + 6.5 * vec2(g.cos(), g.sin()));
+        p.add(Shape::line(icon.collect(), Stroke::new(1.8, on)));
+        p.line_segment([power_c - vec2(0.0, 8.5), power_c - vec2(0.0, 1.5)], Stroke::new(1.8, on));
+        let lr = text(p, pos2(power_c.x - 34.0, top_y), Align2::RIGHT_CENTER, t(Msg::Live), mono(11.0), on, 0.6);
+
+        let peak = self.mic.as_ref().map_or(0.0, |(m, _)| m.link.take_peak());
+        self.input_level = if a.on { peak.max(self.input_level * (-dt * 5.0).exp()) } else { 0.0 };
+        let bar = Rect::from_min_max(pos2(lr.left() - 176.0, top_y - 2.0), pos2(lr.left() - 16.0, top_y + 2.0));
+        p.rect_filled(bar, 2.0, LINE);
+        // −60…0 dBFS; amber in the last 3 dB, where the interface is about to clip.
+        let fill = (1.0 + 20.0 * self.input_level.max(1e-6).log10() / 60.0).clamp(0.0, 1.0);
+        let lit = Rect::from_min_size(bar.min, vec2(bar.width() * fill, bar.height()));
+        p.rect_filled(lit, 2.0, if fill > 0.95 { OFF } else { OK });
+
+        // --- Knobs: the sound on top, EQ and volume below. ---
+        let d = amp::Settings::default();
+        let percent = |v: f32| format!("{:.0}%", v * 100.0);
+        let eq = |v: f32| format!("{:+.1} dB", amp::eq_db(v));
+        let volume = |v: f32| amp::volume_db(v).map_or("OFF".into(), |v| format!("{v:+.1} dB"));
+        let col_w = (r.width() - 2.0 * PAD) / 4.0;
+        let (big_y, small_y) = (r.top() + r.height() * 0.42, r.top() + r.height() * 0.765);
+        type Row<'a> = [(Msg, &'a mut f32, f32, &'a dyn Fn(f32) -> String); 4];
+        let sound: Row = [
+            (Msg::Drive, &mut a.drive, d.drive, &percent),
+            (Msg::Blend, &mut a.blend, d.blend, &percent),
+            (Msg::Tone, &mut a.tone, d.tone, &percent),
+            (Msg::Comp, &mut a.comp, d.comp, &percent),
+        ];
+        let output: Row = [
+            (Msg::Low, &mut a.low, d.low, &eq),
+            (Msg::Mid, &mut a.mid, d.mid, &eq),
+            (Msg::High, &mut a.high, d.high, &eq),
+            (Msg::Volume, &mut a.volume, d.volume, &volume),
+        ];
+        for (row, y, size) in [(sound, big_y, 32.0), (output, small_y, 20.0)] {
+            for (i, (msg, value, reset, show)) in row.into_iter().enumerate() {
+                let c = pos2(r.left() + PAD + col_w * (i as f32 + 0.5), y);
+                *value = knob(ui, c, size, *value, reset, &format!("amp-{}", msg as u8));
+                text(p, c - vec2(0.0, size + 18.0), Align2::CENTER_CENTER, t(msg), mono(11.0), MUTED, 0.6);
+                text(p, c + vec2(0.0, size + 16.0), Align2::CENTER_CENTER, &show(*value), mono(12.0), TEXT, 0.0);
+            }
+        }
+
+        // --- Status: what's wrong, what's connected, or what to do. ---
+        let (status, color) = match (self.live_problem(), &self.mic, &self.speaker) {
+            (Some(problem), ..) => (t(problem).into(), OFF),
+            (None, Ok((m, _)), Some(Ok(s))) if a.on => (format!("{}  >  {}", m.name, s.name), MUTED),
+            _ => (t(Msg::PlugIn).into(), MUTED),
+        };
+        if self.panel.is_none() {
+            text(p, pos2(r.center().x, r.bottom() - 14.0), Align2::CENTER_CENTER, &status, FontId::proportional(13.0), color, 0.0);
+        }
+
+        *self.shared.amp.lock().unwrap() = a;
+    }
+
+    /// Tuner or metronome in a box over the dimmed amp. Closes with the X, Esc or a click outside.
+    fn panel(&mut self, ui: &Ui, panel: Panel, area: Rect, body: Rect, now: f64, dt: f32) {
+        // Sits above the amp, so its knobs don't react while a tool is open.
+        let outside = ui.interact(area, ui.scope_id().with("scrim"), Sense::click_and_drag());
+        ui.painter().rect_filled(area, 0.0, BG.gamma_multiply(0.85));
+        let r = Rect::from_center_size(body.center(), body.size().min(PANEL));
+        let inside = ui.interact(r, ui.scope_id().with("panel"), Sense::click_and_drag());
+        ui.painter().rect(r, 14.0, BG, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        match panel {
+            Panel::Tuner => self.tuner(ui, r, now, dt),
+            Panel::Metronome => self.metronome(ui, r, now),
+        }
+        let c = pos2(r.right() - 18.0, r.top() + 18.0);
+        let close = ui.interact(Rect::from_center_size(c, Vec2::splat(28.0)), ui.scope_id().with("close"), Sense::click());
+        let stroke = Stroke::new(1.5, if close.hovered() { TEXT } else { MUTED });
+        for d in [vec2(4.5, 4.5), vec2(4.5, -4.5)] {
+            ui.painter().line_segment([c - d, c + d], stroke);
+        }
+        if close.clicked() || (outside.clicked() && !inside.clicked()) || ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.panel = None;
         }
     }
 
@@ -200,7 +364,7 @@ impl App {
 
     fn metronome(&mut self, ui: &Ui, r: Rect, now: f64) {
         let p = ui.painter();
-        let mut m = *self.metro.lock().unwrap();
+        let mut m = *self.shared.metro.lock().unwrap();
         let lang = self.lang;
         let t = |msg| lang.t(msg);
 
@@ -214,7 +378,7 @@ impl App {
         }
         let ctl_y = band_top + 50.0;
 
-        m.volume = knob(ui, pos2(col(0), ctl_y), 22.0, m.volume, "volume");
+        m.volume = knob(ui, pos2(col(0), ctl_y), 22.0, m.volume, 1.0, "volume");
         let db = metronome::volume_db(m.volume).map_or("OFF".into(), |d| format!("{d:.1} dB"));
         text(p, pos2(col(0), ctl_y + 40.0), Align2::CENTER_CENTER, &db, mono(12.0), TEXT, 0.0);
 
@@ -274,18 +438,18 @@ impl App {
             let c = play_c + vec2(2.0, 0.0);
             p.add(Shape::convex_polygon(vec![c + vec2(-7.0, -10.0), c + vec2(10.0, 0.0), c + vec2(-7.0, 10.0)], TEXT, Stroke::NONE));
         }
-        let keys = ui.input(|i| (i.key_pressed(Key::Space), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
-        if play.clicked() || keys.0 {
+        let keys = ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
+        if play.clicked() {
             self.toggle(&mut m, now);
         }
-        m.bpm = (m.bpm + if keys.1 { 1.0 } else if keys.2 { -1.0 } else { 0.0 }).clamp(MIN_BPM, MAX_BPM);
+        m.bpm = (m.bpm + if keys.0 { 1.0 } else if keys.1 { -1.0 } else { 0.0 }).clamp(MIN_BPM, MAX_BPM);
 
         if let Some(Err(_)) = self.speaker {
             text(p, pos2(r.center().x, row_y + 60.0), Align2::CENTER_CENTER, t(Msg::NoSpeaker), FontId::proportional(13.0), OFF, 0.0);
         }
 
         // --- Beat dots: ring = current beat, dot above = accent, dot below = second sound. Click to cycle. ---
-        let beat = self.beat.load(Ordering::Relaxed).min(m.beats - 1);
+        let beat = self.shared.beat.load(Ordering::Relaxed).min(m.beats - 1);
         if m.playing && beat != self.last_beat {
             (self.last_beat, self.pulse_at) = (beat, now);
         }
@@ -322,12 +486,12 @@ impl App {
             }
         }
 
-        *self.metro.lock().unwrap() = m;
+        *self.shared.metro.lock().unwrap() = m;
     }
 
     fn toggle(&mut self, m: &mut Settings, now: f64) {
         if !m.playing && self.speaker.is_none() {
-            self.speaker = Some(audio::Speaker::open(self.metro.clone(), self.beat.clone()));
+            self.open_speaker();
         }
         m.playing = !m.playing && matches!(self.speaker, Some(Ok(_)));
         (self.last_beat, self.pulse_at) = (0, now);
@@ -352,8 +516,19 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl App {
+    fn draw(&mut self, ui: &Ui) {
         let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
-        ui.ctx().request_repaint();
+        // Space plays and stops the metronome from any screen.
+        if ui.input(|i| i.key_pressed(Key::Space)) {
+            let mut m = *self.shared.metro.lock().unwrap();
+            self.toggle(&mut m, now);
+            *self.shared.metro.lock().unwrap() = m;
+        }
         // macOS HIG: controls keep their size; extra window space is reflowed, not zoomed.
         // Content sits in a centered column with a max size, so fullscreen stays compact.
         let window = ui.max_rect();
@@ -363,9 +538,14 @@ impl eframe::App for App {
         self.header(ui, Rect::from_min_max(pos2(cols.left(), window.top()), pos2(cols.right(), window.top() + HEADER)));
         let below = Rect::from_min_max(pos2(cols.left(), window.top() + HEADER), pos2(cols.right(), window.bottom()));
         let body = Rect::from_center_size(below.center(), vec2(below.width(), below.height().min(MAX_CONTENT.y - HEADER)));
-        match self.tab {
-            Tab::Tuner => self.tuner(ui, body, now, dt),
-            Tab::Metronome => self.metronome(ui, body, now),
+        self.amp(ui, body, dt);
+        if let Some(panel) = self.panel {
+            let area = Rect::from_min_max(pos2(window.left(), below.top()), window.max);
+            self.panel(ui, panel, area, body, now, dt);
+        }
+        // Animate only while something moves; otherwise wait for input and use no CPU.
+        if self.panel.is_some() || self.shared.amp.lock().unwrap().on {
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -393,12 +573,12 @@ fn stepper(ui: &Ui, rect: Rect, id: &str, value: &str) -> i32 {
     }
 }
 
-/// Rotary knob, 270° sweep. Drag up/down to turn, double-click to reset to max.
-fn knob(ui: &Ui, c: Pos2, r: f32, value: f32, id: &str) -> f32 {
+/// Rotary knob, 270° sweep. Drag up/down to turn, double-click to go back to `reset`.
+fn knob(ui: &Ui, c: Pos2, r: f32, value: f32, reset: f32, id: &str) -> f32 {
     let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(r * 2.0 + 12.0)), ui.scope_id().with(id), Sense::click_and_drag());
     let mut v = (value - resp.drag_delta().y * 0.006).clamp(0.0, 1.0);
     if resp.double_clicked() {
-        v = 1.0;
+        v = reset;
     }
     let p = ui.painter();
     let angle = |v: f32| (135.0 + 270.0 * v).to_radians();
@@ -521,24 +701,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_fonts(fonts());
-            let mic = audio::Mic::open().map(|m| {
-                let d = pitch::Detector::new(m.sample_rate);
-                (m, d)
-            });
-            Ok(Box::new(App {
-                lang: Lang::detect(),
-                tab: Tab::Tuner,
-                mic,
-                reading: None,
-                needle: 0.0,
-                last_detect: 0.0,
-                metro: Arc::new(Mutex::new(Settings::default())),
-                beat: Arc::new(AtomicU32::new(0)),
-                speaker: None,
-                taps: Vec::new(),
-                last_beat: 0,
-                pulse_at: 0.0,
-            }))
+            let mut app = App::new();
+            app.open_mic();
+            Ok(Box::new(app))
         }),
     )
 }

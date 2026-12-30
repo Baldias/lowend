@@ -60,7 +60,7 @@ pub const BEATS: [u32; 6] = [2, 3, 4, 5, 6, 7];
 pub const MIN_DB: f32 = -30.0;
 
 pub fn volume_db(volume: f32) -> Option<f32> {
-    (volume > 0.001).then(|| MIN_DB * (1.0 - volume))
+    (volume > 0.001).then(|| MIN_DB * (1.0 - volume) + 0.0) // + 0.0: never shows "-0.0"
 }
 
 pub const MIN_BPM: f32 = 30.0;
