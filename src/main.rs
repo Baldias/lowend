@@ -8,15 +8,18 @@ mod link;
 mod measure;
 mod metronome;
 mod pitch;
+mod presets;
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, Ui, Vec2, pos2, text::LayoutJob, vec2,
 };
-use amp::Preset;
+use amp::Voice;
 use i18n::{Lang, Msg};
 use metronome::{BEATS, Level, MAX_BPM, MIN_BPM, SUBDIVISIONS, Settings, Sound};
 use pitch::Note;
+use presets::{Preset, Saved};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -55,7 +58,14 @@ const NEEDLE_SPEED: f32 = 14.0;
 enum Panel {
     Tuner,
     Metronome,
+    Eq,
+    Presets,
 }
+
+/// Built-in sounds, always first in the preset list. They can't be edited or deleted.
+const STARTERS: [(Msg, Voice); 3] = [(Msg::Clean, Voice::CLEAN), (Msg::Warm, Voice::WARM), (Msg::Mean, Voice::MEAN)];
+/// Save this long after the last change (seconds).
+const SAVE_DELAY: f64 = 1.0;
 
 struct Reading {
     hz: f32,
@@ -68,6 +78,20 @@ struct App {
     shared: audio::Shared,
     /// Opened on first use, so the app holds no output stream until it's needed.
     speaker: Option<Result<audio::Speaker, String>>,
+    // Presets
+    library: Vec<Preset>,
+    /// Preset in use: a starter, then the library.
+    loaded: usize,
+    /// Text in the name field.
+    name: String,
+    /// Preset whose delete button was clicked once.
+    deleting: Option<usize>,
+    /// Outcome of the last import, export or save.
+    notice: String,
+    /// Where changes are saved; `None` keeps nothing.
+    file: Option<PathBuf>,
+    stored: Saved,
+    changed_at: Option<f64>,
     /// Input meter, falls slowly.
     input_level: f32,
     // Tuner
@@ -89,6 +113,14 @@ impl App {
             panel: None,
             shared: audio::Shared::default(),
             speaker: None,
+            library: Vec::new(),
+            loaded: 0,
+            name: String::new(),
+            deleting: None,
+            notice: String::new(),
+            file: None,
+            stored: Saved::default(),
+            changed_at: None,
             input_level: 0.0,
             mic: Err("not opened yet".into()),
             reading: None,
@@ -98,6 +130,117 @@ impl App {
             last_beat: 0,
             pulse_at: 0.0,
         }
+    }
+
+    /// Picks up where the last run ended, and saves changes to `file` from now on.
+    fn restore(&mut self, file: Option<PathBuf>) {
+        let saved = match file.as_deref().map(Saved::load) {
+            Some(Err(e)) => {
+                // Unreadable: leave the file alone.
+                self.notice = format!("{} {e}", self.lang.t(Msg::Failed));
+                Saved::default()
+            }
+            Some(Ok(saved)) => {
+                self.file = file;
+                saved
+            }
+            None => Saved::default(),
+        };
+        self.library = saved.presets.clone();
+        self.loaded = saved.loaded.min(STARTERS.len() + self.library.len() - 1);
+        self.name = self.library_name();
+        *self.shared.amp.lock().unwrap() = amp::Settings { on: false, volume: saved.volume, voice: saved.amp };
+        *self.shared.metro.lock().unwrap() = Settings { volume: saved.metronome_volume, ..saved.metronome };
+        self.stored = saved;
+    }
+
+    fn snapshot(&self) -> Saved {
+        let (a, m) = (*self.shared.amp.lock().unwrap(), *self.shared.metro.lock().unwrap());
+        Saved {
+            presets: self.library.clone(),
+            loaded: self.loaded,
+            amp: a.voice,
+            volume: a.volume,
+            metronome: song_part(m),
+            metronome_volume: m.volume,
+        }
+    }
+
+    fn store(&mut self) {
+        let now = self.snapshot();
+        if now == self.stored {
+            return;
+        }
+        if let Some(Err(e)) = self.file.as_deref().map(|file| now.store(file)) {
+            self.notice = format!("{} {e}", self.lang.t(Msg::Failed));
+        }
+        self.stored = now;
+    }
+
+    fn preset_count(&self) -> usize {
+        STARTERS.len() + self.library.len()
+    }
+
+    fn preset(&self, i: usize) -> (&str, Voice, Option<Settings>) {
+        match STARTERS.get(i) {
+            Some(&(msg, voice)) => (self.lang.t(msg), voice, None),
+            None => {
+                let p = &self.library[i - STARTERS.len()];
+                (&p.name, p.amp, p.metronome)
+            }
+        }
+    }
+
+    /// Name of the preset in use if it's the user's own, else empty.
+    fn library_name(&self) -> String {
+        if self.loaded < STARTERS.len() { String::new() } else { self.preset(self.loaded).0.into() }
+    }
+
+    /// Switches sound, and tempo if the preset has one. Volumes and playback stay as they are.
+    fn load_preset(&mut self, i: usize) {
+        let (_, voice, metronome) = self.preset(i);
+        self.shared.amp.lock().unwrap().voice = voice;
+        if let Some(new) = metronome {
+            let mut m = self.shared.metro.lock().unwrap();
+            *m = Settings { volume: m.volume, playing: m.playing, ..new };
+        }
+        self.loaded = i;
+        self.name = self.library_name();
+        (self.deleting, self.notice) = (None, String::new());
+    }
+
+    /// Saves the current sound and tempo under the typed name, replacing the user's preset of that name.
+    fn save_preset(&mut self) {
+        let Some(name) = presets::clean_name(&self.name) else { return };
+        let amp = self.shared.amp.lock().unwrap().voice;
+        let metronome = Some(song_part(*self.shared.metro.lock().unwrap()));
+        let new = Preset { name, amp, metronome };
+        let i = self.library.iter().position(|p| p.name == new.name).unwrap_or(self.library.len());
+        if i == self.library.len() {
+            self.library.push(new);
+        } else {
+            self.library[i] = new;
+        }
+        self.loaded = STARTERS.len() + i;
+        self.name = self.library_name();
+    }
+
+    fn delete_preset(&mut self, i: usize) {
+        self.library.remove(i - STARTERS.len());
+        if self.loaded == i {
+            self.loaded = 0;
+        } else if self.loaded > i {
+            self.loaded -= 1;
+        }
+        self.deleting = None;
+    }
+
+    fn import(&mut self, file: Result<Vec<u8>, String>) {
+        let read = file.and_then(|b| String::from_utf8(b).map_err(|e| e.to_string())).and_then(|t| presets::parse(&t));
+        self.notice = match read {
+            Ok(new) => format!("{} {}", self.lang.t(Msg::Imported), presets::merge(&mut self.library, new)),
+            Err(e) => format!("{} {e}", self.lang.t(Msg::Failed)),
+        };
     }
 
     fn open_mic(&mut self) {
@@ -161,11 +304,11 @@ impl App {
         }
 
         // Tools, centered. Click to open, click again to close.
-        let tabs = [(Panel::Tuner, Msg::Tuner), (Panel::Metronome, Msg::Metronome)];
+        let tabs = [(Panel::Tuner, Msg::Tuner), (Panel::Metronome, Msg::Metronome), (Panel::Eq, Msg::Eq)];
         let playing = self.shared.metro.lock().unwrap().playing;
-        let gap = 28.0;
+        let gap = 26.0;
         let widths: Vec<f32> = tabs.iter().map(|&(_, m)| measure(p, self.lang.t(m), mono(11.0), 0.6).x).collect();
-        let mut x = r.center().x - (widths.iter().sum::<f32>() + gap) / 2.0;
+        let mut x = r.center().x - (widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32) / 2.0;
         for ((tab, msg), w) in tabs.into_iter().zip(widths) {
             let rect = Rect::from_min_size(pos2(x, hy - 10.0), vec2(w, 20.0));
             let resp = ui.interact(rect.expand(6.0), ui.scope_id().with(msg as u8), Sense::click());
@@ -203,19 +346,19 @@ impl App {
 
         // --- Top row: preset, input level, power. ---
         let top_y = r.top() + 30.0;
-        let preset = Preset::of(&a);
-        let label = t(match preset {
-            Some(Preset::Clean) => Msg::Clean,
-            Some(Preset::Warm) => Msg::Warm,
-            Some(Preset::Mean) => Msg::Mean,
-            None => Msg::Custom,
-        });
-        let pill = Rect::from_min_size(pos2(r.left() + PAD, top_y - 18.0), vec2(180.0, 36.0));
-        let step = stepper(ui, pill, "amp-preset", label);
+        let (name, voice, _) = self.preset(self.loaded);
+        // A star marks changes not saved to the preset.
+        let label = format!("{name}{}", if a.voice == voice { "" } else { " *" });
+        let pill = Rect::from_min_size(pos2(r.left() + PAD, top_y - 18.0), vec2(230.0, 36.0));
+        let step = stepper(ui, pill, "amp-preset", &label);
+        // The chevrons step through presets, the name opens the list.
+        let name_area = Rect::from_min_max(pill.min, pos2(pill.right() - 46.0, pill.bottom()));
+        if ui.interact(name_area, ui.scope_id().with("amp-preset-name"), Sense::click()).clicked() {
+            self.panel = Some(Panel::Presets);
+        }
         if step != 0 {
-            let i = preset.and_then(|p| Preset::ALL.iter().position(|&q| q == p));
-            // From custom knobs, either chevron lands on the first preset.
-            a = Preset::ALL[i.map_or(0, |i| cycle(i, Preset::ALL.len(), step))].apply(a);
+            self.load_preset(cycle(self.loaded, self.preset_count(), step));
+            a.voice = self.shared.amp.lock().unwrap().voice;
         }
 
         let power_c = pos2(r.right() - PAD - 22.0, top_y);
@@ -237,31 +380,39 @@ impl App {
         let lit = Rect::from_min_size(bar.min, vec2(bar.width() * fill, bar.height()));
         p.rect_filled(lit, 2.0, if fill > 0.95 { OFF } else { OK });
 
-        // --- Knobs: the sound on top, EQ and volume below. ---
+        // --- Knobs: the essentials on top, finer shaping below. ---
         let d = amp::Settings::default();
-        let percent = |v: f32| format!("{:.0}%", v * 100.0);
-        let eq = |v: f32| format!("{:+.1} dB", amp::eq_db(v));
-        let volume = |v: f32| amp::volume_db(v).map_or("OFF".into(), |v| format!("{v:+.1} dB"));
-        let col_w = (r.width() - 2.0 * PAD) / 4.0;
-        let (big_y, small_y) = (r.top() + r.height() * 0.42, r.top() + r.height() * 0.765);
-        type Row<'a> = [(Msg, &'a mut f32, f32, &'a dyn Fn(f32) -> String); 4];
-        let sound: Row = [
-            (Msg::Drive, &mut a.drive, d.drive, &percent),
-            (Msg::Blend, &mut a.blend, d.blend, &percent),
-            (Msg::Tone, &mut a.tone, d.tone, &percent),
-            (Msg::Comp, &mut a.comp, d.comp, &percent),
+        let percent: &Show = &|v| format!("{:.0}%", v * 100.0);
+        let db: &Show = &signed_db;
+        let volume: &Show = &|v| amp::volume_db(v).map_or("OFF".into(), signed_db);
+        let (unit, eq) = ([0.0, 1.0], [-amp::EQ_DB, amp::EQ_DB]);
+        let v = &mut a.voice;
+        let (low_mid, high_mid) = (hertz(v.low_mid_hz), hertz(v.high_mid_hz));
+        let top = vec![
+            (t(Msg::Drive), &mut v.drive, d.voice.drive, unit, percent),
+            (t(Msg::Blend), &mut v.blend, d.voice.blend, unit, percent),
+            (t(Msg::Tone), &mut v.tone, d.voice.tone, unit, percent),
+            (t(Msg::Comp), &mut v.comp, d.voice.comp, unit, percent),
+            (t(Msg::Volume), &mut a.volume, d.volume, unit, volume),
         ];
-        let output: Row = [
-            (Msg::Low, &mut a.low, d.low, &eq),
-            (Msg::Mid, &mut a.mid, d.mid, &eq),
-            (Msg::High, &mut a.high, d.high, &eq),
-            (Msg::Volume, &mut a.volume, d.volume, &volume),
+        let bottom = vec![
+            (t(Msg::Grunt), &mut v.grunt, d.voice.grunt, unit, percent),
+            (t(Msg::Attack), &mut v.attack, d.voice.attack, unit, percent),
+            (t(Msg::Low), &mut v.low, 0.0, eq, db),
+            (low_mid.as_str(), &mut v.low_mid, 0.0, eq, db),
+            (high_mid.as_str(), &mut v.high_mid, 0.0, eq, db),
+            (t(Msg::High), &mut v.high, 0.0, eq, db),
         ];
-        for (row, y, size) in [(sound, big_y, 32.0), (output, small_y, 20.0)] {
-            for (i, (msg, value, reset, show)) in row.into_iter().enumerate() {
+        for (row, y, size) in [(top, r.top() + r.height() * 0.42, 32.0), (bottom, r.top() + r.height() * 0.765, 20.0)] {
+            let col_w = (r.width() - 2.0 * PAD) / row.len() as f32;
+            for (i, (label, value, reset, [lo, hi], show)) in row.into_iter().enumerate() {
                 let c = pos2(r.left() + PAD + col_w * (i as f32 + 0.5), y);
-                *value = knob(ui, c, size, *value, reset, &format!("amp-{}", msg as u8));
-                text(p, c - vec2(0.0, size + 18.0), Align2::CENTER_CENTER, t(msg), mono(11.0), MUTED, 0.6);
+                let pos = |v: f32| (v - lo) / (hi - lo);
+                let turned = knob(ui, c, size, pos(*value), pos(reset), &format!("amp-{size}-{i}"));
+                if turned != pos(*value) {
+                    *value = lo + turned * (hi - lo);
+                }
+                text(p, c - vec2(0.0, size + 18.0), Align2::CENTER_CENTER, label, mono(11.0), MUTED, 0.6);
                 text(p, c + vec2(0.0, size + 16.0), Align2::CENTER_CENTER, &show(*value), mono(12.0), TEXT, 0.0);
             }
         }
@@ -279,8 +430,8 @@ impl App {
         *self.shared.amp.lock().unwrap() = a;
     }
 
-    /// Tuner or metronome in a box over the dimmed amp. Closes with the X, Esc or a click outside.
-    fn panel(&mut self, ui: &Ui, panel: Panel, area: Rect, body: Rect, now: f64, dt: f32) {
+    /// A tool in a box over the dimmed amp. Closes with the X, Esc or a click outside.
+    fn panel(&mut self, ui: &mut Ui, panel: Panel, area: Rect, body: Rect, now: f64, dt: f32) {
         // Sits above the amp, so its knobs don't react while a tool is open.
         let outside = ui.interact(area, ui.scope_id().with("scrim"), Sense::click_and_drag());
         ui.painter().rect_filled(area, 0.0, BG.gamma_multiply(0.85));
@@ -290,16 +441,182 @@ impl App {
         match panel {
             Panel::Tuner => self.tuner(ui, r, now, dt),
             Panel::Metronome => self.metronome(ui, r, now),
+            Panel::Eq => self.equalizer(ui, r),
+            Panel::Presets => self.presets(ui, r),
         }
         let c = pos2(r.right() - 18.0, r.top() + 18.0);
         let close = ui.interact(Rect::from_center_size(c, Vec2::splat(28.0)), ui.scope_id().with("close"), Sense::click());
-        let stroke = Stroke::new(1.5, if close.hovered() { TEXT } else { MUTED });
-        for d in [vec2(4.5, 4.5), vec2(4.5, -4.5)] {
-            ui.painter().line_segment([c - d, c + d], stroke);
-        }
+        cross(ui.painter(), c, 4.5, if close.hovered() { TEXT } else { MUTED });
         if close.clicked() || (outside.clicked() && !inside.clicked()) || ui.input(|i| i.key_pressed(Key::Escape)) {
             self.panel = None;
+            (self.deleting, self.notice) = (None, String::new());
         }
+    }
+
+    /// The four EQ bands as points on their response curve.
+    fn equalizer(&mut self, ui: &Ui, r: Rect) {
+        let p = ui.painter();
+        let mut a = *self.shared.amp.lock().unwrap();
+        let v = &mut a.voice;
+        let g = Rect::from_min_max(r.min + vec2(48.0, 44.0), r.max - vec2(PAD, 70.0));
+        const HZ: [f32; 2] = [30.0, 12_000.0];
+        const SPAN_DB: f32 = 15.0;
+        let x_of = |hz: f32| g.left() + (hz / HZ[0]).ln() / (HZ[1] / HZ[0]).ln() * g.width();
+        let hz_of = |x: f32| HZ[0] * (HZ[1] / HZ[0]).powf((x - g.left()) / g.width());
+        let y_of = |db: f32| g.center().y - db / SPAN_DB * g.height() / 2.0;
+        let db_of = |y: f32| (g.center().y - y) / (g.height() / 2.0) * SPAN_DB;
+
+        text(p, pos2(g.left(), r.top() + 22.0), Align2::LEFT_CENTER, self.lang.t(Msg::EqHint), FontId::proportional(13.0), MUTED, 0.0);
+        for db in [-12.0, 0.0, 12.0] {
+            p.hline(g.x_range(), y_of(db), Stroke::new(1.0, if db == 0.0 { MUTED } else { LINE }));
+            text(p, pos2(g.left() - 8.0, y_of(db)), Align2::RIGHT_CENTER, &format!("{db:+.0}"), mono(11.0), MUTED, 0.0);
+        }
+        for hz in [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0] {
+            p.vline(x_of(hz), g.y_range(), Stroke::new(1.0, SURFACE_HI));
+            text(p, pos2(x_of(hz), g.bottom() + 12.0), Align2::CENTER_CENTER, &hertz(hz), mono(10.0), MUTED, 0.0);
+        }
+
+        // Drag first, then draw what the values became.
+        let bands = [
+            ("low", &mut v.low, None),
+            ("low-mid", &mut v.low_mid, Some((&mut v.low_mid_hz, amp::LOW_MID_HZ))),
+            ("high-mid", &mut v.high_mid, Some((&mut v.high_mid_hz, amp::HIGH_MID_HZ))),
+            ("high", &mut v.high, None),
+        ];
+        let mut points = Vec::new();
+        for (i, (id, gain, sweep)) in bands.into_iter().enumerate() {
+            let fixed = if i == 0 { amp::LOW_HZ } else { amp::HIGH_HZ };
+            let at = pos2(x_of(sweep.as_ref().map_or(fixed, |(hz, _)| **hz)), y_of(*gain));
+            let resp = ui.interact(Rect::from_center_size(at, Vec2::splat(28.0)), ui.scope_id().with(("eq", id)), Sense::click_and_drag());
+            let moved = resp.drag_delta();
+            if moved != Vec2::ZERO {
+                *gain = db_of(at.y + moved.y).clamp(-amp::EQ_DB, amp::EQ_DB);
+            }
+            if resp.double_clicked() {
+                *gain = 0.0;
+            }
+            let hz = match sweep {
+                Some((hz, [lo, hi])) => {
+                    if moved != Vec2::ZERO {
+                        *hz = hz_of(at.x + moved.x).clamp(lo, hi);
+                    }
+                    *hz
+                }
+                None => fixed,
+            };
+            points.push((hz, *gain, resp.hovered() || resp.dragged()));
+        }
+        let steps = 0..=160;
+        let xs: Vec<f32> = steps.map(|i| g.left() + g.width() * i as f32 / 160.0).collect();
+        let curve = v.eq_curve(xs.iter().map(|&x| hz_of(x)));
+        // Neighbouring bands add up; keep the line inside the graph.
+        let line = xs.iter().zip(curve).map(|(&x, db)| pos2(x, y_of(db.clamp(-SPAN_DB, SPAN_DB)))).collect();
+        p.add(Shape::line(line, Stroke::new(2.5, TEXT)));
+        for (i, (hz, db, hot)) in points.into_iter().enumerate() {
+            p.circle(pos2(x_of(hz), y_of(db)), if hot { 9.0 } else { 7.0 }, OK, Stroke::new(2.0, BG));
+            let x = r.left() + r.width() * (i as f32 + 0.5) / 4.0;
+            text(p, pos2(x, r.bottom() - 34.0), Align2::CENTER_CENTER, &hertz(hz), mono(11.0), MUTED, 0.0);
+            text(p, pos2(x, r.bottom() - 17.0), Align2::CENTER_CENTER, &signed_db(db), mono(12.0), TEXT, 0.0);
+        }
+        *self.shared.amp.lock().unwrap() = a;
+    }
+
+    /// Preset list: click to load, name + save to keep the current sound, import and export as JSON.
+    fn presets(&mut self, ui: &mut Ui, r: Rect) {
+        let lang = self.lang;
+        let t = |msg| lang.t(msg);
+        let y = r.top() + 48.0;
+        let field = Rect::from_min_size(pos2(r.left() + PAD, y - 17.0), vec2(220.0, 34.0));
+        ui.painter().rect_filled(field, 8.0, SURFACE);
+        let edit = egui::TextEdit::singleline(&mut self.name)
+            .hint_text(t(Msg::PresetName))
+            .font(FontId::proportional(15.0))
+            .text_color(TEXT)
+            .frame(egui::Frame::NONE)
+            .align(egui::Align2::LEFT_CENTER);
+        let typed = ui.put(field.shrink2(vec2(12.0, 2.0)), edit);
+        let entered = typed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
+        let clean = presets::clean_name(&self.name);
+        let exists = clean.as_ref().is_some_and(|n| self.library.iter().any(|p| p.name == *n));
+        let button = |ui: &Ui, x: f32, msg| {
+            text_button(ui, Rect::from_min_size(pos2(x, y - 17.0), vec2(90.0, 34.0)), t(msg), clean.is_some() || !matches!(msg, Msg::Save))
+        };
+        if button(ui, field.right() + 10.0, if exists { Msg::Update } else { Msg::Save }) || (entered && clean.is_some()) {
+            self.save_preset();
+        }
+        let right = r.right() - PAD - 90.0;
+        if button(ui, right - 100.0, Msg::Import) {
+            if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                self.import(std::fs::read(path).map_err(|e| e.to_string()));
+            }
+        }
+        if button(ui, right, Msg::Export) {
+            if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("lowend-presets.json").save_file() {
+                self.notice = match std::fs::write(path, presets::export(&self.library)) {
+                    Ok(()) => format!("{} {}", t(Msg::Exported), self.library.len()),
+                    Err(e) => format!("{} {e}", t(Msg::Failed)),
+                };
+            }
+        }
+
+        // --- List, two columns. ---
+        let list = Rect::from_min_max(pos2(r.left() + PAD, y + 30.0), pos2(r.right() - PAD, r.bottom() - 32.0));
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(list));
+        egui::ScrollArea::vertical().auto_shrink(false).show(&mut inner, |ui| {
+            let (count, cell_h, gap) = (self.preset_count(), 34.0, 8.0);
+            let size = vec2(ui.available_width(), count.div_ceil(2) as f32 * (cell_h + gap));
+            let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+            let w = (area.width() - gap) / 2.0;
+            let mut delete = None;
+            for i in 0..count {
+                let min = area.min + vec2((i % 2) as f32 * (w + gap), (i / 2) as f32 * (cell_h + gap));
+                let cell = Rect::from_min_size(min, vec2(w, cell_h));
+                let resp = ui.interact(cell, ui.scope_id().with(("preset", i)), Sense::click());
+                let own = i >= STARTERS.len();
+                let x_rect = Rect::from_min_max(pos2(cell.right() - 30.0, cell.top()), cell.max);
+                let sure = self.deleting == Some(i);
+                let del_rect = if sure { x_rect.with_min_x(cell.right() - 76.0) } else { x_rect };
+                let del = own.then(|| ui.interact(del_rect, ui.scope_id().with(("delete", i)), Sense::click()));
+
+                let p = ui.painter();
+                p.rect_filled(cell, 8.0, if resp.hovered() { SURFACE_HI } else { SURFACE });
+                if self.loaded == i {
+                    p.rect_stroke(cell, 8.0, Stroke::new(1.5, OK), StrokeKind::Inside);
+                }
+                let (name, _, metronome) = self.preset(i);
+                let mut end = cell.right() - 34.0;
+                if sure {
+                    end = text(p, pos2(cell.right() - 12.0, cell.center().y), Align2::RIGHT_CENTER, t(Msg::Delete), FontId::proportional(13.0), OFF, 0.0).left();
+                } else if let Some(m) = metronome {
+                    let info = format!("{}/4 {:.0}", m.beats, m.bpm);
+                    end = text(p, pos2(end, cell.center().y), Align2::RIGHT_CENTER, &info, mono(11.0), MUTED, 0.0).left();
+                }
+                let x = cell.left() + 12.0;
+                let name = elide(p, name, FontId::proportional(14.0), end - 8.0 - x);
+                text(p, pos2(x, cell.center().y), Align2::LEFT_CENTER, &name, FontId::proportional(14.0), TEXT, 0.0);
+                if let Some(del) = &del {
+                    if !sure {
+                        cross(p, x_rect.center(), 3.5, if del.hovered() { TEXT } else { MUTED });
+                    }
+                    // Two clicks to delete: the first one asks.
+                    if del.clicked() && sure {
+                        delete = Some(i);
+                    } else if del.clicked() {
+                        self.deleting = Some(i);
+                    }
+                }
+                if resp.clicked() {
+                    self.load_preset(i);
+                }
+            }
+            if let Some(i) = delete {
+                self.delete_preset(i);
+            }
+        });
+        let p = ui.painter();
+        let notice = elide(p, &self.notice, FontId::proportional(13.0), r.width() - 2.0 * PAD);
+        text(p, pos2(r.left() + PAD, r.bottom() - 16.0), Align2::LEFT_CENTER, &notice, FontId::proportional(13.0), MUTED, 0.0);
     }
 
     fn tuner(&mut self, ui: &Ui, r: Rect, now: f64, dt: f32) {
@@ -520,13 +837,17 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.draw(ui);
     }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.store();
+    }
 }
 
 impl App {
-    fn draw(&mut self, ui: &Ui) {
+    fn draw(&mut self, ui: &mut Ui) {
         let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
-        // Space plays and stops the metronome from any screen.
-        if ui.input(|i| i.key_pressed(Key::Space)) {
+        // Space plays and stops the metronome from any screen, unless it's being typed.
+        if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(Key::Space)) {
             let mut m = *self.shared.metro.lock().unwrap();
             self.toggle(&mut m, now);
             *self.shared.metro.lock().unwrap() = m;
@@ -545,6 +866,19 @@ impl App {
             let area = Rect::from_min_max(pos2(window.left(), below.top()), window.max);
             self.panel(ui, panel, area, body, now, dt);
         }
+        // Preset files can be dropped anywhere on the window.
+        for file in ui.input(|i| i.raw.dropped_files.clone()) {
+            self.import(file.bytes());
+            self.panel = Some(Panel::Presets);
+        }
+        // Save once changes settle, not on every step of a knob.
+        if self.snapshot() == self.stored {
+            self.changed_at = None;
+        } else if now - *self.changed_at.get_or_insert(now) < SAVE_DELAY || ui.input(|i| i.pointer.any_down()) {
+            ui.ctx().request_repaint_after_secs(SAVE_DELAY as f32);
+        } else {
+            self.store();
+        }
         // Animate only while something moves; otherwise wait for input and use no CPU.
         if self.panel.is_some() || self.shared.amp.lock().unwrap().on {
             ui.ctx().request_repaint();
@@ -552,7 +886,48 @@ impl App {
     }
 }
 
+/// The part of the metronome that belongs to a song: not its volume, nor whether it's playing.
+fn song_part(m: Settings) -> Settings {
+    Settings { volume: Settings::default().volume, playing: false, ..m }
+}
+
+type Show = dyn Fn(f32) -> String;
+
+fn signed_db(db: f32) -> String {
+    // Rounded first, so a hair below zero doesn't read "-0.0".
+    format!("{:+.1} dB", (db * 10.0).round() / 10.0 + 0.0)
+}
+
+fn hertz(hz: f32) -> String {
+    if hz < 1000.0 { format!("{hz:.0} Hz") } else { format!("{:.1} kHz", hz / 1000.0) }
+}
+
 // --- Widgets ---
+
+fn cross(p: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+    for d in [vec2(r, r), vec2(r, -r)] {
+        p.line_segment([c - d, c + d], Stroke::new(1.5, color));
+    }
+}
+
+fn text_button(ui: &Ui, rect: Rect, label: &str, enabled: bool) -> bool {
+    // Position, not label, is the id: the label can change under the cursor.
+    let resp = ui.interact(rect, ui.scope_id().with(("button", rect.left() as i32)), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, if enabled && resp.hovered() { SURFACE_HI } else { SURFACE });
+    text(p, rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(14.0), if enabled { TEXT } else { MUTED }, 0.0);
+    enabled && resp.clicked()
+}
+
+/// Cuts `s` with "..." so it fits in `width`.
+fn elide(p: &egui::Painter, s: &str, font: FontId, width: f32) -> String {
+    let mut cut = s.to_string();
+    let mut chars: Vec<char> = s.chars().collect();
+    while measure(p, &cut, font.clone(), 0.0).x > width && chars.pop().is_some() {
+        cut = chars.iter().collect::<String>().trim_end().to_string() + "...";
+    }
+    cut
+}
 
 fn cycle(i: usize, len: usize, step: i32) -> usize {
     (i as i32 + step).rem_euclid(len as i32) as usize
@@ -563,7 +938,8 @@ fn stepper(ui: &Ui, rect: Rect, id: &str, value: &str) -> i32 {
     let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     let p = ui.painter();
     p.rect_filled(rect, 8.0, if resp.hovered() { SURFACE_HI } else { SURFACE });
-    text(p, pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, value, FontId::proportional(15.0), TEXT, 0.0);
+    let value = elide(p, value, FontId::proportional(15.0), rect.width() - 62.0);
+    text(p, pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, &value, FontId::proportional(15.0), TEXT, 0.0);
     let prev = pos2(rect.right() - 34.0, rect.center().y);
     let next = pos2(rect.right() - 16.0, rect.center().y);
     for (c, dir) in [(prev, -1.0), (next, 1.0)] {
@@ -704,6 +1080,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             cc.egui_ctx.set_fonts(fonts());
             let mut app = App::new();
+            app.restore(presets::file());
             app.open_mic();
             Ok(Box::new(app))
         }),

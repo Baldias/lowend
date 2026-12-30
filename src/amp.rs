@@ -1,64 +1,120 @@
-//! Bass amp: gate → compressor → clean + distorted paths → 3-band EQ → volume. No I/O: audio.rs feeds it a device.
+//! Bass amp: gate → compressor → clean + distorted paths → 4-band EQ → volume. No I/O: audio.rs feeds it a device.
 
+use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 
-/// Knob positions, all 0…1. EQ knobs are flat at 0.5.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Settings {
-    pub on: bool,
+/// Everything that shapes the sound: what a preset stores.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Voice {
+    // 0…1
     pub drive: f32,
     /// Clean/distorted mix: 0 = clean only, 1 = distorted only.
     pub blend: f32,
     /// Brightness of the distorted path.
     pub tone: f32,
     pub comp: f32,
+    /// How much low end goes into the distortion: 0 = tight, 1 = fat.
+    pub grunt: f32,
+    /// How much treble goes into the distortion: 0 = smooth, 0.5 = flat, 1 = biting.
+    pub attack: f32,
+    // EQ gains in dB, ±EQ_DB
     pub low: f32,
-    pub mid: f32,
+    pub low_mid: f32,
+    pub high_mid: f32,
     pub high: f32,
-    pub volume: f32,
+    // Mid band centers, Hz
+    pub low_mid_hz: f32,
+    pub high_mid_hz: f32,
+}
+
+pub const EQ_DB: f32 = 12.0;
+pub const LOW_HZ: f32 = 100.0;
+pub const HIGH_HZ: f32 = 4000.0;
+/// The mid bands sweep over everything the switches on common bass preamps reach (about 200 Hz to 3 kHz).
+pub const LOW_MID_HZ: [f32; 2] = [150.0, 1000.0];
+pub const HIGH_MID_HZ: [f32; 2] = [600.0, 3500.0];
+
+impl Voice {
+    pub const CLEAN: Voice = Voice {
+        drive: 0.2,
+        blend: 0.0,
+        tone: 0.5,
+        comp: 0.35,
+        grunt: 0.5,
+        attack: 0.5,
+        low: 0.0,
+        low_mid: 0.0,
+        high_mid: 0.0,
+        high: 0.0,
+        low_mid_hz: 400.0,
+        high_mid_hz: 1500.0,
+    };
+    pub const WARM: Voice =
+        Voice { drive: 0.35, blend: 0.4, tone: 0.35, comp: 0.4, attack: 0.4, low: 1.0, low_mid: 1.0, high: -1.5, ..Self::CLEAN };
+    pub const MEAN: Voice =
+        Voice { drive: 0.7, blend: 0.6, tone: 0.6, comp: 0.5, attack: 0.6, low: 1.0, high_mid: 2.5, high: 1.0, ..Self::CLEAN };
+
+    /// Every value inside its range, so a hand-written file can't break the audio.
+    pub fn sanitized(self) -> Voice {
+        let fix = |v: f32, d: f32, [lo, hi]: [f32; 2]| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        let (d, unit, eq) = (Self::CLEAN, [0.0, 1.0], [-EQ_DB, EQ_DB]);
+        Voice {
+            drive: fix(self.drive, d.drive, unit),
+            blend: fix(self.blend, d.blend, unit),
+            tone: fix(self.tone, d.tone, unit),
+            comp: fix(self.comp, d.comp, unit),
+            grunt: fix(self.grunt, d.grunt, unit),
+            attack: fix(self.attack, d.attack, unit),
+            low: fix(self.low, d.low, eq),
+            low_mid: fix(self.low_mid, d.low_mid, eq),
+            high_mid: fix(self.high_mid, d.high_mid, eq),
+            high: fix(self.high, d.high, eq),
+            low_mid_hz: fix(self.low_mid_hz, d.low_mid_hz, LOW_MID_HZ),
+            high_mid_hz: fix(self.high_mid_hz, d.high_mid_hz, HIGH_MID_HZ),
+        }
+    }
+
+    fn eq(&self, sr: f32) -> [Biquad; 4] {
+        [
+            Biquad::new(Shape::LowShelf(self.low), sr, LOW_HZ, FRAC_1_SQRT_2),
+            Biquad::new(Shape::Peak(self.low_mid), sr, self.low_mid_hz, 0.9),
+            Biquad::new(Shape::Peak(self.high_mid), sr, self.high_mid_hz, 0.9),
+            Biquad::new(Shape::HighShelf(self.high), sr, HIGH_HZ, FRAC_1_SQRT_2),
+        ]
+    }
+
+    /// EQ response in dB at each frequency, for drawing the curve.
+    pub fn eq_curve(&self, hz: impl Iterator<Item = f32>) -> Vec<f32> {
+        const SR: f32 = 48_000.0;
+        let bands = self.eq(SR);
+        hz.map(|f| bands.iter().map(|b| b.response_db(f, SR)).sum()).collect()
+    }
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Self::CLEAN
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Preset {
-    Clean,
-    Warm,
-    Mean,
-}
-
-impl Preset {
-    pub const ALL: [Preset; 3] = [Preset::Clean, Preset::Warm, Preset::Mean];
-
-    /// Sets the sound, keeps power and volume.
-    pub fn apply(self, s: Settings) -> Settings {
-        let (drive, blend, tone, comp, low, mid, high) = match self {
-            Preset::Clean => (0.2, 0.0, 0.5, 0.35, 0.5, 0.5, 0.5),
-            Preset::Warm => (0.35, 0.4, 0.35, 0.4, 0.55, 0.55, 0.45),
-            Preset::Mean => (0.7, 0.6, 0.6, 0.5, 0.55, 0.6, 0.55),
-        };
-        Settings { drive, blend, tone, comp, low, mid, high, ..s }
-    }
-
-    /// The preset these knobs match, if untouched since it was applied.
-    pub fn of(s: &Settings) -> Option<Preset> {
-        Self::ALL.into_iter().find(|p| p.apply(*s) == *s)
-    }
+pub struct Settings {
+    pub on: bool,
+    /// Knob position 0…1.
+    pub volume: f32,
+    pub voice: Voice,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let zero = Settings { on: false, drive: 0.0, blend: 0.0, tone: 0.0, comp: 0.0, low: 0.0, mid: 0.0, high: 0.0, volume: 0.6 };
-        Preset::Clean.apply(zero)
+        Settings { on: false, volume: 0.6, voice: Voice::CLEAN }
     }
 }
 
 /// Volume knob: 0 = off, then −40…+12 dB.
 pub fn volume_db(v: f32) -> Option<f32> {
     (v > 0.001).then(|| -40.0 + 52.0 * v)
-}
-
-/// EQ knob: ±12 dB, flat in the middle.
-pub fn eq_db(v: f32) -> f32 {
-    (v - 0.5) * 24.0
 }
 
 const MAX_DRIVE_DB: f32 = 45.0;
@@ -101,14 +157,22 @@ enum Shape {
 }
 
 impl Biquad {
-    fn new(shape: Shape, sr: f32, hz: f32, q: f32) -> Self {
-        let mut f = Biquad::default();
-        f.set(shape, sr, hz, q);
-        f
+    /// Takes over another filter's response, keeps the state so moving a knob doesn't click.
+    fn retune(&mut self, to: Biquad) {
+        (self.b, self.a) = (to.b, to.a);
     }
 
-    /// Changes the response, keeps the state so moving a knob doesn't click.
-    fn set(&mut self, shape: Shape, sr: f32, hz: f32, q: f32) {
+    fn response_db(&self, hz: f32, sr: f32) -> f32 {
+        let w = TAU * hz / sr;
+        let size = |c: [f32; 3]| {
+            let re = c[0] + c[1] * w.cos() + c[2] * (2.0 * w).cos();
+            let im = c[1] * w.sin() + c[2] * (2.0 * w).sin();
+            re.hypot(im)
+        };
+        20.0 * (size(self.b) / size([1.0, self.a[0], self.a[1]])).log10()
+    }
+
+    fn new(shape: Shape, sr: f32, hz: f32, q: f32) -> Self {
         let (sin, cos) = (TAU * hz / sr).sin_cos();
         let alpha = sin / (2.0 * q);
         let (b, a) = match shape {
@@ -137,8 +201,7 @@ impl Biquad {
                 )
             }
         };
-        self.b = b.map(|x| x / a[0]);
-        self.a = [a[1] / a[0], a[2] / a[0]];
+        Biquad { b: b.map(|x| x / a[0]), a: [a[1] / a[0], a[2] / a[0]], z: [0.0; 2] }
     }
 
     fn run(&mut self, x: f32) -> f32 {
@@ -158,7 +221,12 @@ struct HighPass {
 
 impl HighPass {
     fn new(sr: f32, hz: f32) -> Self {
-        HighPass { k: 1.0 - (-TAU * hz / sr).exp(), low: 0.0 }
+        let mut f = HighPass::default();
+        f.set(sr, hz);
+        f
+    }
+    fn set(&mut self, sr: f32, hz: f32) {
+        self.k = 1.0 - (-TAU * hz / sr).exp();
     }
     fn run(&mut self, x: f32) -> f32 {
         self.low = flush(self.low + self.k * (x - self.low));
@@ -169,7 +237,7 @@ impl HighPass {
 pub struct Amp {
     sr: f32,
     /// Knobs after smoothing; what the DSP actually uses.
-    s: Settings,
+    v: Voice,
     /// Output gain, eased so power and volume never click.
     level: f32,
     tick: u32,
@@ -178,11 +246,12 @@ pub struct Amp {
     gate_gain: f32,
     comp_env: f32,
     pre: HighPass,
+    attack: Biquad,
     up: [Biquad; 2],
     down: [Biquad; 2],
     dc: HighPass,
     tone: Biquad,
-    eq: [Biquad; 3],
+    eq: [Biquad; 4],
     drive_gain: f32,
     drive_makeup: f32,
 }
@@ -193,19 +262,20 @@ impl Amp {
         let anti_alias = [0.541_196, 1.306_563].map(|q| Biquad::new(Shape::LowPass, sr * OVERSAMPLE as f32, sr * 0.4, q));
         let mut amp = Amp {
             sr,
-            s: Settings::default(),
+            v: Voice::CLEAN,
             level: 0.0,
             tick: 0,
             gate_env: 0.0,
             gate_open: false,
             gate_gain: 0.0,
             comp_env: 0.0,
-            pre: HighPass::new(sr, 120.0),
+            pre: HighPass::default(),
+            attack: Biquad::default(),
             up: anti_alias,
             down: anti_alias,
             dc: HighPass::new(sr, 10.0),
             tone: Biquad::default(),
-            eq: [Biquad::default(); 3],
+            eq: [Biquad::default(); 4],
             drive_gain: 1.0,
             drive_makeup: 1.0,
         };
@@ -219,29 +289,36 @@ impl Amp {
     }
 
     fn update(&mut self) {
-        let s = self.s;
-        self.drive_gain = gain(MAX_DRIVE_DB * s.drive);
+        let v = self.v;
+        self.pre.set(self.sr, 400.0 * 0.1f32.powf(v.grunt));
+        self.attack.retune(Biquad::new(Shape::HighShelf((v.attack - 0.5) * 24.0), self.sr, 1500.0, FRAC_1_SQRT_2));
+        self.drive_gain = gain(MAX_DRIVE_DB * v.drive);
         // More drive = more grit at about the same loudness.
         self.drive_makeup = NOMINAL / (NOMINAL * self.drive_gain).tanh();
-        self.tone.set(Shape::LowPass, self.sr, 800.0 * 10f32.powf(s.tone), FRAC_1_SQRT_2);
-        self.eq[0].set(Shape::LowShelf(eq_db(s.low)), self.sr, 100.0, FRAC_1_SQRT_2);
-        self.eq[1].set(Shape::Peak(eq_db(s.mid)), self.sr, 500.0, 0.8);
-        self.eq[2].set(Shape::HighShelf(eq_db(s.high)), self.sr, 2500.0, FRAC_1_SQRT_2);
+        self.tone.retune(Biquad::new(Shape::LowPass, self.sr, 800.0 * 10f32.powf(v.tone), FRAC_1_SQRT_2));
+        for (band, new) in self.eq.iter_mut().zip(v.eq(self.sr)) {
+            band.retune(new);
+        }
     }
 
-    fn smooth_knobs(&mut self, to: &Settings) {
+    fn smooth_knobs(&mut self, to: Voice) {
         let k = coef(self.sr / CONTROL as f32, 0.02);
-        let s = &mut self.s;
+        let v = &mut self.v;
         for (v, t) in [
-            (&mut s.drive, to.drive),
-            (&mut s.blend, to.blend),
-            (&mut s.tone, to.tone),
-            (&mut s.comp, to.comp),
-            (&mut s.low, to.low),
-            (&mut s.mid, to.mid),
-            (&mut s.high, to.high),
+            (&mut v.drive, to.drive),
+            (&mut v.blend, to.blend),
+            (&mut v.tone, to.tone),
+            (&mut v.comp, to.comp),
+            (&mut v.grunt, to.grunt),
+            (&mut v.attack, to.attack),
+            (&mut v.low, to.low),
+            (&mut v.low_mid, to.low_mid),
+            (&mut v.high_mid, to.high_mid),
+            (&mut v.high, to.high),
+            (&mut v.low_mid_hz, to.low_mid_hz),
+            (&mut v.high_mid_hz, to.high_mid_hz),
         ] {
-            *v += k * (t.clamp(0.0, 1.0) - *v);
+            *v += k * (t - *v);
         }
         self.update();
     }
@@ -260,7 +337,7 @@ impl Amp {
         let k = coef(self.sr, if a > self.comp_env { 0.006 } else { 0.15 });
         self.comp_env = flush(self.comp_env + k * (a - self.comp_env));
         // One knob: ratio from 1:1 to 6:1, makeup brings a normal note back to its level.
-        let slope = 1.0 - 1.0 / (1.0 + 5.0 * self.s.comp);
+        let slope = 1.0 - 1.0 / (1.0 + 5.0 * self.v.comp);
         let env_db = 20.0 * self.comp_env.max(1e-6).log10();
         let reduction = (env_db - COMP_THRESHOLD_DB).max(0.0) * slope;
         let makeup = (20.0 * NOMINAL.log10() - COMP_THRESHOLD_DB) * slope;
@@ -271,7 +348,7 @@ impl Amp {
         // Lows skip the distortion and rejoin after it, so they stay tight and full at any blend.
         let high = self.pre.run(x);
         let low = x - high;
-        let x = high * self.drive_gain;
+        let x = self.attack.run(high) * self.drive_gain;
         let mut out = 0.0;
         for i in 0..OVERSAMPLE {
             let v = if i == 0 { x * OVERSAMPLE as f32 } else { 0.0 };
@@ -287,7 +364,7 @@ impl Amp {
     /// Next mono output sample, always within ±1.
     pub fn process(&mut self, x: f32, to: &Settings) -> f32 {
         if self.tick == 0 {
-            self.smooth_knobs(to);
+            self.smooth_knobs(to.voice.sanitized());
         }
         self.tick = (self.tick + 1) % CONTROL;
 
@@ -295,7 +372,7 @@ impl Amp {
         let x = self.gate(x);
         let clean = self.compress(x);
         let dirty = self.distort(clean);
-        let mix = clean + self.s.blend * (dirty - clean);
+        let mix = clean + self.v.blend * (dirty - clean);
         let y = self.eq.iter_mut().fold(mix, |v, f| f.run(v));
 
         let target = if to.on { volume_db(to.volume.clamp(0.0, 1.0)).map_or(0.0, gain) } else { 0.0 };
@@ -319,8 +396,12 @@ pub mod tests {
     /// 0 dB volume.
     const UNITY: f32 = 40.0 / 52.0;
 
-    fn flat() -> Settings {
-        Settings { on: true, drive: 0.0, blend: 0.0, tone: 0.5, comp: 0.0, low: 0.5, mid: 0.5, high: 0.5, volume: UNITY }
+    pub const STARTERS: [(&str, Voice); 3] = [("Clean", Voice::CLEAN), ("Warm", Voice::WARM), ("Mean", Voice::MEAN)];
+
+    const FLAT: Voice = Voice { drive: 0.0, comp: 0.0, ..Voice::CLEAN };
+
+    fn on(voice: Voice) -> Settings {
+        Settings { on: true, volume: UNITY, voice }
     }
 
     fn sine(hz: f32, amp: f32, secs: f32) -> Vec<f32> {
@@ -328,7 +409,8 @@ pub mod tests {
     }
 
     /// Runs `input` through a fresh amp, returns the settled second half.
-    fn run(input: &[f32], s: Settings) -> Vec<f32> {
+    fn run(input: &[f32], voice: Voice) -> Vec<f32> {
+        let s = on(voice);
         let mut amp = Amp::new(SR);
         let out: Vec<f32> = input.iter().map(|&x| amp.process(x, &s)).collect();
         out[out.len() / 2..].to_vec()
@@ -362,7 +444,7 @@ pub mod tests {
     #[test]
     fn flat_settings_leave_the_bass_alone() {
         for hz in [41.0, 98.0, 400.0, 3000.0] {
-            let out = run(&sine(hz, NOMINAL, 2.0), flat());
+            let out = run(&sine(hz, NOMINAL, 2.0), FLAT);
             assert!(db(tone_at(&out, hz) / NOMINAL).abs() < 0.1, "{hz} Hz level");
             assert!(harmonics(&out, hz) < 0.005, "{hz} Hz distortion {}", harmonics(&out, hz));
         }
@@ -370,7 +452,7 @@ pub mod tests {
 
     #[test]
     fn drive_adds_grit_not_volume() {
-        let at = |drive| run(&sine(200.0, NOMINAL, 2.0), Settings { drive, blend: 1.0, tone: 1.0, ..flat() });
+        let at = |drive| run(&sine(200.0, NOMINAL, 2.0), Voice { drive, blend: 1.0, tone: 1.0, ..FLAT });
         let outs = [0.0, 0.25, 0.5, 1.0].map(at);
         let grit = outs.each_ref().map(|o| harmonics(o, 200.0));
         assert!(grit.is_sorted() && grit[3] > 0.3, "{grit:?}");
@@ -384,7 +466,7 @@ pub mod tests {
     fn blend_never_thins_the_lows() {
         for hz in [31.0, 41.0, 55.0] {
             for (drive, blend) in [(0.3, 0.5), (0.7, 0.5), (0.35, 1.0), (0.7, 1.0), (1.0, 1.0)] {
-                let out = run(&sine(hz, NOMINAL, 2.0), Settings { drive, blend, ..flat() });
+                let out = run(&sine(hz, NOMINAL, 2.0), Voice { drive, blend, ..FLAT });
                 let change = db(tone_at(&out, hz) / NOMINAL);
                 assert!(change > -1.5, "{hz} Hz, drive {drive}, blend {blend}: {change} dB");
             }
@@ -394,7 +476,7 @@ pub mod tests {
     #[test]
     fn full_drive_does_not_alias() {
         // 1100 Hz: high for a bass. Anything off its harmonics is aliasing.
-        let out = run(&sine(1100.0, NOMINAL, 2.0), Settings { drive: 1.0, blend: 1.0, tone: 1.0, ..flat() });
+        let out = run(&sine(1100.0, NOMINAL, 2.0), Voice { drive: 1.0, blend: 1.0, tone: 1.0, ..FLAT });
         let f = tone_at(&out, 1100.0);
         let worst = (1..150).map(|k| k as f32 * 100.0).filter(|h| h % 1100.0 != 0.0).map(|h| tone_at(&out, h)).fold(0.0, f32::max);
         assert!(db(worst / f) < -50.0, "{} dB", db(worst / f));
@@ -403,40 +485,71 @@ pub mod tests {
     #[test]
     fn compressor_evens_out_notes() {
         let range = |comp| {
-            let s = Settings { comp, ..flat() };
+            let s = Voice { comp, ..FLAT };
             db(rms(&run(&sine(80.0, 0.5, 2.0), s)) / rms(&run(&sine(80.0, 0.06, 2.0), s)))
         };
         let (off, on) = (range(0.0), range(1.0));
         assert!((off - 18.4).abs() < 0.2 && on < 9.0, "{off} → {on}");
         // A normal note keeps its level, and a low E isn't mangled.
-        let e = run(&sine(41.0, NOMINAL, 4.0), Settings { comp: 0.5, ..flat() });
+        let e = run(&sine(41.0, NOMINAL, 4.0), Voice { comp: 0.5, ..FLAT });
         assert!(db(tone_at(&e, 41.0) / NOMINAL).abs() < 4.0);
         assert!(harmonics(&e, 41.0) < 0.05, "{}", harmonics(&e, 41.0));
     }
 
     #[test]
     fn gate_kills_hiss_keeps_quiet_notes() {
-        let hiss = run(&sine(1000.0, 0.0003, 4.0), flat()); // −70 dBFS
+        let hiss = run(&sine(1000.0, 0.0003, 4.0), FLAT); // −70 dBFS
         assert!(rms(&hiss) < 1e-6, "{}", rms(&hiss));
-        let quiet = run(&sine(80.0, 0.002, 4.0), flat()); // −54 dBFS note tail
+        let quiet = run(&sine(80.0, 0.002, 4.0), FLAT); // −54 dBFS note tail
         assert!(db(tone_at(&quiet, 80.0) / 0.002).abs() < 0.5);
     }
 
     #[test]
-    fn eq_knobs_move_their_band() {
-        let level = |hz, s| db(tone_at(&run(&sine(hz, 0.05, 2.0), s), hz) / 0.05);
-        let (low, mid, high) = (Settings { low: 1.0, ..flat() }, Settings { mid: 0.0, ..flat() }, Settings { high: 1.0, ..flat() });
-        assert!((level(41.0, low) - 12.0).abs() < 1.0 && level(2000.0, low).abs() < 0.5);
-        assert!((level(500.0, mid) + 12.0).abs() < 0.5 && level(41.0, mid).abs() < 0.5);
-        assert!((level(8000.0, high) - 12.0).abs() < 1.0 && level(100.0, high).abs() < 0.5);
+    fn eq_matches_the_curve_on_screen() {
+        for v in [
+            Voice { low: 12.0, ..FLAT },
+            Voice { low_mid: -12.0, low_mid_hz: 250.0, ..FLAT },
+            Voice { high_mid: 9.0, high_mid_hz: 3000.0, ..FLAT },
+            Voice { low: -6.0, low_mid: 5.0, high_mid: -4.0, high: 8.0, ..FLAT },
+        ] {
+            let hz = [41.0, 100.0, 250.0, 800.0, 3000.0, 8000.0];
+            for (f, want) in hz.into_iter().zip(v.eq_curve(hz.into_iter())) {
+                let got = db(tone_at(&run(&sine(f, 0.05, 2.0), v), f) / 0.05);
+                assert!((got - want).abs() < 0.2, "{f} Hz: {got}, curve says {want}");
+            }
+        }
+        let boosted = Voice { low_mid: -12.0, low_mid_hz: 250.0, ..FLAT }.eq_curve([250.0].into_iter());
+        assert!((boosted[0] + 12.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn grunt_and_attack_pick_what_gets_distorted() {
+        let grit = |hz, v| harmonics(&run(&sine(hz, NOMINAL, 2.0), Voice { drive: 0.4, blend: 1.0, tone: 1.0, ..v }), hz);
+        let low = [0.0, 0.5, 1.0].map(|grunt| grit(55.0, Voice { grunt, ..FLAT }));
+        assert!(low[0] * 1.5 < low[1] && low[1] * 1.5 < low[2], "{low:?}");
+        let high = [0.0, 0.5, 1.0].map(|attack| grit(2500.0, Voice { attack, ..FLAT }));
+        assert!(high[0] * 1.5 < high[1] && high[1] < high[2], "{high:?}");
+    }
+
+    #[test]
+    fn broken_values_are_repaired() {
+        let bad = Voice { drive: f32::NAN, blend: 7.0, low: -99.0, low_mid_hz: 0.0, high_mid_hz: 1e9, ..FLAT }.sanitized();
+        assert_eq!((bad.drive, bad.blend, bad.low), (Voice::CLEAN.drive, 1.0, -EQ_DB));
+        assert_eq!((bad.low_mid_hz, bad.high_mid_hz), (LOW_MID_HZ[0], HIGH_MID_HZ[1]));
     }
 
     #[test]
     fn output_is_always_safe() {
         for sr in [44_100.0, 48_000.0, 96_000.0] {
             let mut amp = Amp::new(sr);
-            let max = Settings { on: true, drive: 1.0, blend: 0.5, tone: 1.0, comp: 1.0, low: 1.0, mid: 1.0, high: 1.0, volume: 1.0 };
-            let min = Settings { on: true, drive: 0.0, blend: 0.0, tone: 0.0, comp: 0.0, low: 0.0, mid: 0.0, high: 0.0, volume: 0.0 };
+            let max = Settings {
+                volume: 1.0,
+                ..on(Voice { drive: 1.0, blend: 0.5, tone: 1.0, comp: 1.0, grunt: 1.0, attack: 1.0, low: 12.0, low_mid: 12.0, high_mid: 12.0, high: 12.0, low_mid_hz: 1000.0, high_mid_hz: 600.0 })
+            };
+            let min = Settings {
+                volume: 0.0,
+                ..on(Voice { drive: 0.0, blend: 0.0, tone: 0.0, comp: 0.0, grunt: 0.0, attack: 0.0, low: -12.0, low_mid: -12.0, high_mid: -12.0, high: -12.0, low_mid_hz: 150.0, high_mid_hz: 3500.0 })
+            };
             for i in 0..sr as usize {
                 let x = match i % 1000 {
                     0 => f32::NAN,
@@ -453,22 +566,13 @@ pub mod tests {
     #[test]
     fn power_fades_without_clicks() {
         let mut amp = Amp::new(SR);
-        let (on, off) = (flat(), Settings { on: false, ..flat() });
+        let (on, off) = (on(FLAT), Settings { on: false, ..on(FLAT) });
         assert!(amp.idle(&off));
         let x = sine(50.0, NOMINAL, 1.0);
         let out: Vec<f32> = x.iter().enumerate().map(|(i, &x)| amp.process(x, if i < 24_120 { &on } else { &off })).collect();
         let jump = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
         assert!(jump < 0.004, "{jump}");
         assert!(amp.idle(&off));
-    }
-
-    #[test]
-    fn presets_are_recognized_until_edited() {
-        for p in Preset::ALL {
-            let s = p.apply(Settings { volume: 0.2, ..Settings::default() });
-            assert_eq!((Preset::of(&s), s.volume), (Some(p), 0.2));
-            assert_eq!(Preset::of(&Settings { drive: s.drive + 0.01, ..s }), None);
-        }
     }
 
     /// Fake plucked bass line, for listening to the presets with no bass at hand:
@@ -480,14 +584,16 @@ pub mod tests {
         let dry: Vec<f32> = notes.iter().enumerate().flat_map(|(i, &m)| pluck(m, if i % 4 == 0 { 1.0 } else { 0.6 }, 0.35)).collect();
         std::fs::create_dir_all("target/demo").unwrap();
         write_wav("target/demo/0-dry.wav", &dry);
-        for (i, p) in Preset::ALL.into_iter().enumerate() {
-            let s = p.apply(Settings { on: true, volume: UNITY + 0.08, ..Settings::default() });
+        let songs = crate::presets::Saved::default().presets;
+        let all = STARTERS.map(|(n, v)| (n.to_string(), v)).into_iter().chain(songs.into_iter().map(|p| (p.name, p.amp)));
+        for (i, (name, voice)) in all.enumerate() {
+            let s = Settings { on: true, volume: UNITY + 0.08, voice };
             let mut amp = Amp::new(SR);
             let t = std::time::Instant::now();
             let out: Vec<f32> = dry.iter().map(|&x| amp.process(x, &s)).collect();
             let load = t.elapsed().as_secs_f32() / (dry.len() as f32 / SR) * 100.0;
-            println!("{p:?}: {load:.2}% of one core, rms {:.1} dB (dry {:.1})", db(rms(&out)), db(rms(&dry)));
-            write_wav(&format!("target/demo/{}-{p:?}.wav", i + 1), &out);
+            println!("{name}: {load:.2}% of one core, rms {:.1} dB (dry {:.1})", db(rms(&out)), db(rms(&dry)));
+            write_wav(&format!("target/demo/{}-{name}.wav", i + 1), &out);
         }
     }
 

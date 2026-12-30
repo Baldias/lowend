@@ -7,6 +7,9 @@ edition = "2024"
 cpal = "0.18.2"
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
 pyin = "1.2.0"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sys-locale = "0.3.2"
 
 # pyin is slow unoptimized; keep debug builds usable.

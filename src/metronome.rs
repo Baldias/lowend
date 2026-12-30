@@ -1,8 +1,10 @@
 //! Metronome engine: sample-accurate clock + synthesized sounds. No I/O: audio.rs feeds it a device.
 
+use serde::{Deserialize, Deserializer, Serialize};
 use std::f32::consts::TAU;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Sound {
     Click,
     Wood,
@@ -13,7 +15,8 @@ impl Sound {
     pub const ALL: [Sound; 3] = [Sound::Click, Sound::Wood, Sound::Drums];
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub bpm: f32,
     /// Beats per bar (time signature n/4).
@@ -22,14 +25,39 @@ pub struct Settings {
     pub sub: u32,
     pub sound: Sound,
     /// Knob position 0…1; 1 = 0 dB, 0 = muted.
+    #[serde(skip)]
     pub volume: f32,
+    #[serde(skip)]
     pub playing: bool,
     /// Per-beat level, indexed by beat (only the first `beats` are used).
+    #[serde(rename = "accents", deserialize_with = "accents")]
     pub levels: [Level; MAX_BEATS],
 }
 
+/// Accents in a file can list just the beats of the bar.
+fn accents<'de, D: Deserializer<'de>>(d: D) -> Result<[Level; MAX_BEATS], D::Error> {
+    let mut levels = [Level::Normal; MAX_BEATS];
+    for (to, from) in levels.iter_mut().zip(Vec::<Level>::deserialize(d)?) {
+        *to = from;
+    }
+    Ok(levels)
+}
+
+impl Settings {
+    /// Every value inside its range, so a hand-written file can't break the audio.
+    pub fn sanitized(self) -> Settings {
+        Settings {
+            bpm: if self.bpm.is_finite() { self.bpm.clamp(MIN_BPM, MAX_BPM) } else { Self::default().bpm },
+            beats: self.beats.clamp(BEATS[0], MAX_BEATS as u32),
+            sub: self.sub.clamp(1, 4),
+            ..self
+        }
+    }
+}
+
 /// How a beat sounds. Click a beat dot to cycle Accent → Alt → Normal → Mute.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Level {
     /// Strong hit: kick / high click. Dot above.
     Accent,

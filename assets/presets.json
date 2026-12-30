@@ -1,0 +1,48 @@
+{
+  "presets": [
+    {
+      "name": "Cosmic Girl",
+      "amp": { "drive": 0.2, "blend": 0.12, "tone": 0.4, "comp": 0.6, "grunt": 0.4, "attack": 0.45, "low": 2.0, "low_mid": 1.5, "low_mid_hz": 300, "high_mid": 1.5, "high_mid_hz": 1200, "high": -1.0 },
+      "metronome": { "bpm": 120, "beats": 4, "sub": 2, "sound": "drums", "accents": ["accent", "alt", "accent", "alt"] }
+    },
+    {
+      "name": "The Less I Know the Better",
+      "amp": { "drive": 0.42, "blend": 0.45, "tone": 0.3, "comp": 0.65, "grunt": 0.55, "attack": 0.4, "low": 1.5, "low_mid": 3.0, "low_mid_hz": 500, "high_mid": 2.0, "high_mid_hz": 1000, "high": -4.0 },
+      "metronome": { "bpm": 118, "beats": 4, "sub": 2, "sound": "drums", "accents": ["accent", "alt", "accent", "alt"] }
+    },
+    {
+      "name": "Fragments of Time",
+      "amp": { "drive": 0.15, "blend": 0.08, "tone": 0.4, "comp": 0.55, "grunt": 0.4, "attack": 0.4, "low": 1.5, "low_mid": -1.0, "low_mid_hz": 350, "high_mid": 2.0, "high_mid_hz": 900, "high": 0.5 },
+      "metronome": { "bpm": 130, "beats": 4, "sub": 2, "sound": "drums", "accents": ["accent", "alt", "accent", "alt"] }
+    },
+    {
+      "name": "Money",
+      "amp": { "drive": 0.3, "blend": 0.25, "tone": 0.45, "comp": 0.35, "grunt": 0.45, "attack": 0.5, "low": 0.5, "low_mid": 1.0, "low_mid_hz": 400, "high_mid": 3.0, "high_mid_hz": 1500, "high": 1.0 },
+      "metronome": { "bpm": 122, "beats": 7, "sub": 3, "sound": "drums", "accents": ["accent", "alt", "normal", "alt", "accent", "alt", "normal"] }
+    },
+    {
+      "name": "Funk",
+      "amp": { "drive": 0.15, "blend": 0.05, "tone": 0.55, "comp": 0.6, "low": 1.5, "low_mid": -2.0, "low_mid_hz": 400, "high_mid": 2.5, "high_mid_hz": 1500, "high": 1.5 }
+    },
+    {
+      "name": "Motown",
+      "amp": { "drive": 0.3, "blend": 0.2, "tone": 0.15, "comp": 0.45, "grunt": 0.55, "attack": 0.25, "low": 2.5, "low_mid": 2.0, "low_mid_hz": 250, "high_mid": -2.0, "high_mid_hz": 2000, "high": -8.0 }
+    },
+    {
+      "name": "Slap",
+      "amp": { "drive": 0.1, "blend": 0.0, "tone": 0.6, "comp": 0.6, "low": 3.5, "low_mid": -5.0, "low_mid_hz": 500, "high_mid": 1.0, "high_mid_hz": 2800, "high": 4.5 }
+    },
+    {
+      "name": "Indie",
+      "amp": { "drive": 0.4, "blend": 0.35, "tone": 0.4, "comp": 0.45, "grunt": 0.5, "attack": 0.5, "low": 0.5, "low_mid": 2.0, "low_mid_hz": 600, "high_mid": 2.0, "high_mid_hz": 1200, "high": -2.0 }
+    },
+    {
+      "name": "Modern Grind",
+      "amp": { "drive": 0.65, "blend": 0.55, "tone": 0.7, "comp": 0.6, "grunt": 0.25, "attack": 0.75, "low": 2.0, "low_mid": -3.0, "low_mid_hz": 350, "high_mid": 3.0, "high_mid_hz": 2800, "high": 2.0 }
+    },
+    {
+      "name": "Fuzz",
+      "amp": { "drive": 0.9, "blend": 0.7, "tone": 0.45, "comp": 0.25, "grunt": 0.8, "attack": 0.45, "low": 0.0, "low_mid": 0.0, "low_mid_hz": 400, "high_mid": 0.0, "high_mid_hz": 1500, "high": -2.0 }
+    }
+  ]
+}

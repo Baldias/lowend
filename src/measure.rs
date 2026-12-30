@@ -4,7 +4,7 @@
 //! 2. Render that file through the gear to compare, save the results as target/measure/<name>.wav
 //! 3. `cargo test --release compare -- --ignored --nocapture` prints lowend's presets next to them
 
-use crate::amp::{Amp, Preset, Settings, tests::{pluck, write_wav}};
+use crate::amp::{Amp, Settings, Voice, tests::{STARTERS, pluck, write_wav}};
 use std::f64::consts::TAU;
 
 const SR: f32 = 48_000.0;
@@ -132,7 +132,8 @@ fn read_wav(bytes: &[u8]) -> Result<(Vec<f32>, f32), String> {
     Err("no audio in the file".into())
 }
 
-fn through_amp(s: Settings) -> Vec<f32> {
+fn through_amp(voice: Voice) -> Vec<f32> {
+    let s = Settings { on: true, voice, ..Settings::default() };
     let mut amp = Amp::new(SR);
     signal().into_iter().map(|x| amp.process(x, &s)).collect()
 }
@@ -197,9 +198,9 @@ fn write_signal() {
 #[test]
 #[ignore]
 fn compare() {
-    let mut all: Vec<(String, Report)> = Preset::ALL
+    let mut all: Vec<(String, Report)> = STARTERS
         .into_iter()
-        .map(|p| (format!("lw {p:?}"), analyze(&through_amp(p.apply(Settings { on: true, ..Settings::default() })), SR)))
+        .map(|(name, voice)| (format!("lw {name}"), analyze(&through_amp(voice), SR)))
         .collect();
     let mut files: Vec<_> = std::fs::read_dir(DIR).into_iter().flatten().flatten().map(|e| e.path()).collect();
     files.sort();
