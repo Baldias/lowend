@@ -268,8 +268,10 @@ impl Amp {
     }
 
     fn distort(&mut self, x: f32) -> f32 {
-        // Lows stay out of the distortion: they come from the clean path and stay tight.
-        let x = self.pre.run(x) * self.drive_gain;
+        // Lows skip the distortion and rejoin after it, so they stay tight and full at any blend.
+        let high = self.pre.run(x);
+        let low = x - high;
+        let x = high * self.drive_gain;
         let mut out = 0.0;
         for i in 0..OVERSAMPLE {
             let v = if i == 0 { x * OVERSAMPLE as f32 } else { 0.0 };
@@ -279,7 +281,7 @@ impl Amp {
             out = self.down.iter_mut().fold(v, |v, f| f.run(v));
         }
         let y = self.dc.run(out) * self.drive_makeup;
-        self.tone.run(y)
+        low + self.tone.run(y)
     }
 
     /// Next mono output sample, always within ±1.
@@ -310,7 +312,7 @@ fn limit(x: f32) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const SR: f32 = 48_000.0;
@@ -379,11 +381,12 @@ mod tests {
     }
 
     #[test]
-    fn lows_survive_any_blend_with_clean() {
-        for hz in [31.0, 41.0, 55.0, 82.0, 110.0] {
-            for drive in [0.3, 0.7, 1.0] {
-                let out = run(&sine(hz, NOMINAL, 2.0), Settings { drive, blend: 0.5, ..flat() });
-                assert!(db(tone_at(&out, hz) / NOMINAL) > -6.5, "{hz} Hz, drive {drive}");
+    fn blend_never_thins_the_lows() {
+        for hz in [31.0, 41.0, 55.0] {
+            for (drive, blend) in [(0.3, 0.5), (0.7, 0.5), (0.35, 1.0), (0.7, 1.0), (1.0, 1.0)] {
+                let out = run(&sine(hz, NOMINAL, 2.0), Settings { drive, blend, ..flat() });
+                let change = db(tone_at(&out, hz) / NOMINAL);
+                assert!(change > -1.5, "{hz} Hz, drive {drive}, blend {blend}: {change} dB");
             }
         }
     }
@@ -489,7 +492,7 @@ mod tests {
     }
 
     /// Karplus-Strong string.
-    fn pluck(midi: i32, force: f32, secs: f32) -> Vec<f32> {
+    pub fn pluck(midi: i32, force: f32, secs: f32) -> Vec<f32> {
         let period = (SR / (440.0 * 2f32.powf((midi - 69) as f32 / 12.0))) as usize;
         let at = period / 6; // pluck point near the bridge pickup
         let mut string: Vec<f32> = (0..period)
@@ -504,7 +507,7 @@ mod tests {
             .collect()
     }
 
-    fn write_wav(path: &str, x: &[f32]) {
+    pub fn write_wav(path: &str, x: &[f32]) {
         let len = x.len() as u32 * 2;
         let mut w = Vec::new();
         w.extend(b"RIFF");

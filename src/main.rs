@@ -4,6 +4,8 @@ mod amp;
 mod audio;
 mod i18n;
 mod link;
+#[cfg(test)]
+mod measure;
 mod metronome;
 mod pitch;
 

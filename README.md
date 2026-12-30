@@ -33,6 +33,8 @@ Bluetooth headphones are too slow to play through. On Windows audio goes through
 
 No bass at hand? `cargo test --release render_demo -- --ignored` renders a synthesized bass line through each preset into `target/demo/`.
 
+To compare the amp with other gear from the outside (response, compression, harmonics), see the steps at the top of `src/measure.rs`.
+
 ## Architecture
 
 All Rust, one crate, split so porting touches one file:
